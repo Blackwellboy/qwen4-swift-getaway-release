@@ -27,6 +27,12 @@ This launcher runs the original ALDRISE profile. RC1 benchmarks use a separately
 
 [Build](#build-a-bundle) · [Verify](#verify-the-weights) · [Launch](#start-a-local-server) · [Measurements](#original-build-benchmarks) · [Rollback](SWITCH.md)
 
+## Which workload fits?
+
+Measured with the patched RC1 engine on a single capped GB10 per run. Use the interactive profile for a single coding session or repeated questions about one document. At 128K, median time to first token was 15.0 seconds cold and about 0.20 seconds on a new question after reuse. The separate 32-stream throughput profile reached 776 aggregate tokens/s.
+
+For eight simultaneous coding agents on different repositories, Basalt BE finished in 41.49 seconds versus 121.32 seconds for the 24-slot Swift candidate. Both completed all 48 turns correctly. See [per-turn latency and cache evidence](BENCHMARKS.md#eight-coding-sessions-on-different-repositories).
+
 ## Prerequisites
 
 - A reserved Linux GB10 host with NVIDIA container support, Bash, Docker and a working single-Spark [ALDRISE image](https://github.com/Aldrise/aldrise-qwen4-spark/tree/42ec68eb1f2b355607295fce34aa164dd73631bd). The launcher expects the engine, HTTP server and Dual-SAM library under `/app`.

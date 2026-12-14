@@ -14,3 +14,16 @@ Measured on single GB10 hosts at 2,000 MHz, temperature zero, thinking off. Figu
 The same-binary interactive ABBA gate passed. Its control used original flags on the patched engine. For eight simultaneous coding agents on distinct repositories, published Basalt BE was faster at 41.5 seconds versus 121 seconds for the 24-slot candidate. Keep that recommendation separate from aggregate generation rates.
 
 The two longer-profile prose checks at 32K and 64K repeated synthetic passcodes despite instructions to omit them. The 512K prose response was too short. The successful forward lookup at one million tokens is a single synthetic case. Validate your own data and workload before relying on long-context answers.
+
+## Eight coding sessions on different repositories
+
+Measured with eight distinct matched starting prompts, six turns each. Both runs completed 48/48 turns correctly on separate capped GB10s. TTFT is time to first token in seconds. First turns and follow-ups are grouped separately.
+
+| Profile | First median | Follow-up median | Follow-up p95 | Follow-ups reporting cached tokens | Wall time |
+|---|---:|---:|---:|---:|---:|
+| Swift Getaway RC1, 24 slots | 10.32 | 16.805 | 19.09 | 0/40 | 121.32 s |
+| Basalt BE | 27.955 | 1.181 | 1.694 | 40/40 | 41.49 s |
+
+Basalt reported 681,328 cached tokens across 682,836 follow-up prompt tokens. Swift reported zero across 682,892. Cache counters are engine-reported. Slot selection, archive policy and counter reporting need separate controlled tests to establish causality. Shared-document measurements cover a different workload.
+
+For compatible JSONL traces run `python3 tests/agent_cache.py baseline.jsonl candidate.jsonl`. Each file must contain one agentconc group with per-turn records. The analyzer checks initial prompt hashes by session and uses nearest-rank p95. An invalid or incomplete answer suppresses that run's speed summary and returns a failing exit code.
