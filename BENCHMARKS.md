@@ -1,6 +1,6 @@
 # Swift Getaway RC1 benchmarks
 
-Measured on single GB10 hosts at 2,000 MHz, temperature zero, thinking off. Figures describe separate profiles. The packaging wrapper alone does not reproduce the patched RC1 runtime.
+Measured on single GB10 hosts at 2,000 MHz, temperature zero, thinking off. Figures describe separate profiles. These were measured on a privately patched RC1 engine that is not part of this release; the public launcher runs stock ALDRISE V5.9.2 and will not reproduce them. The stock-engine measurements are in the README.
 
 | Measured workload | Result | Scope |
 |---|---|---|

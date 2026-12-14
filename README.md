@@ -23,13 +23,13 @@ tags:
 
 [Download the overlay](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Swift-Getaway) · [RC1 measurements](BENCHMARKS.md)
 
-This launcher runs the original ALDRISE profile. RC1 benchmarks use a separately patched engine. Check the runtime before comparing results.
+This launcher runs the stock ALDRISE V5.9.2 engine with the original profile; its measurements are under [Original build benchmarks](#original-build-benchmarks). The RC1 figures quoted below and in BENCHMARKS.md came from a privately patched engine that is **not part of this release**, so this launcher will not reproduce them. Check the runtime before comparing results.
 
-[Build](#build-a-bundle) · [Verify](#verify-the-weights) · [Launch](#start-a-local-server) · [Measurements](#original-build-benchmarks) · [Rollback](SWITCH.md)
+[Build](#build-a-bundle) · [Verify](#verify-the-weights) · [Launch](#start-a-local-server) · [Measurements](#original-build-benchmarks) · [Known issues](#known-issues) · [Rollback](SWITCH.md)
 
 ## Which workload fits?
 
-Measured with the patched RC1 engine on a single capped GB10 per run. Use the interactive profile for a single coding session or repeated questions about one document. At 128K, median time to first token was 15.0 seconds cold and about 0.20 seconds on a new question after reuse. The separate 32-stream throughput profile reached 776 aggregate tokens/s.
+Measured with the private patched RC1 engine (not included here) on a single capped GB10 per run. Use the interactive profile for a single coding session or repeated questions about one document. At 128K, median time to first token was 15.0 seconds cold and about 0.20 seconds on a new question after reuse. The separate 32-stream throughput profile reached 776 aggregate tokens/s.
 
 For eight simultaneous coding agents on different repositories, Basalt BE finished in 41.49 seconds versus 121.32 seconds for the 24-slot Swift candidate. Both completed all 48 turns correctly. See [per-turn latency and cache evidence](BENCHMARKS.md#eight-coding-sessions-on-different-repositories).
 
@@ -43,7 +43,7 @@ For eight simultaneous coding agents on different repositories, Basalt BE finish
 
 ## Download the overlay
 
-In a Python environment with a compatible PyTorch build, run the following. The downloader verifies the full file digest. While the model is private, authenticate with an account that has read access before downloading.
+In a Python environment with a compatible PyTorch build, run the following. The downloader pins the Hugging Face revision and verifies the full file digest. No login is needed.
 
 ~~~bash
 git clone https://github.com/Blackwellboy/qwen4-swift-getaway-release.git
@@ -137,6 +137,17 @@ Check for a completed response containing `OK`. The model name alone cannot dist
 ## Tests
 
 Run `python3 tests/packaging.py` for synthetic extraction, bundle, checksum, index and launcher checks. The tests use temporary directories and a mock Docker command. Real hardware validation is a separate step.
+
+## Known issues
+
+Measured on the ALDRISE V5.9.2 server stack in December 2026. They apply to this launcher too.
+
+- The OpenAI `stop` parameter is ignored: generation runs past stop strings, streamed or not.
+- `response_format` (`json_object`, `json_schema`) is ignored: asked for a schema, the model often answers in prose. Validate JSON yourself.
+- More than about 32 simultaneous connections can return an empty 200 response, because the engine socket accepts a backlog of 32. Keep concurrent requests at or below 32, or retry empty responses.
+- After a container restart, chat requests can return HTTP 500 for about 100 seconds while `/v1/models` already answers. Wait for a real completion before sending traffic.
+- A relaunch can be refused by a stale socket left by the previous container. Remove it, or use a fresh container prefix.
+- The launcher sets no Docker restart policy.
 
 ## Original build benchmarks
 
