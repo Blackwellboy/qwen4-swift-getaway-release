@@ -1,0 +1,18 @@
+Third-party components and licences
+
+This repository contains scripts and documentation by BlackwellBoy (Apache-2.0, see the LICENSE text at
+https://www.apache.org/licenses/LICENSE-2.0). The model weights it describes are not stored here; they combine the
+following works, each under its own licence:
+
+- Qwen4-35B-A3B, Copyright Alibaba Cloud (Qwen team). Apache License 2.0. https://huggingface.co/Qwen/Qwen4-35B-A3B
+- Qwen4-35B-A3B-uncensored weights by Ben Carman (benthecarman). Apache License 2.0.
+  https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored
+- Optional RadixArk NVFP4 prefill weights. Apache License 2.0. https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+- Spellbreaker tool by Ben Carman (benthecarman). MIT License.
+  https://github.com/benthecarman/spellbreaker
+- ALDRISE engine, QTIP expert bundle and DSpark16 drafter, Copyright 2026 Aldridge Research in Intelligent Systems
+  Engineering (ALDRISE). Apache License 2.0. https://github.com/Aldrise/aldrise-qwen4-spark
+- Swift-Qwen4-35B-A3B, UkisAI. Apache License 2.0. https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B
+  Modified: the Spellbreaker edit was applied to Swift's attention weights.
+
+Modifications: the weights were edited and repacked by BlackwellBoy as described in README.md. Licence texts: see each project's repository.

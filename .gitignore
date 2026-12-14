@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.safetensors
+*.bin
+*.log
+.env
+.cache/
+.venv/
