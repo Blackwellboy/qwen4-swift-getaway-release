@@ -19,181 +19,114 @@ tags:
 
 # Swift Getaway
 
-**Qwen4-35B-A3B on one NVIDIA DGX Spark (GB10).** Swift Getaway combines UkisAI’s Swift attention weights with Ben Carman’s Spellbreaker edit, ALDRISE’s QTIP experts and its DSpark16 speculative drafter. It serves text through a local OpenAI-compatible API.
+**Qwen4-35B-A3B on one NVIDIA DGX Spark (GB10).** Swift Getaway combines UkisAI's Swift attention weights, which think for less time, with Ben Carman's Spellbreaker edit, and runs them on the ALDRISE V8.3.2 engine. It reads text and pictures and serves an OpenAI and Anthropic style API on your own machine.
 
-[Download the overlay](https://huggingface.co/BlackwellBoy/Qwen4-35B-A3B-Swift-Getaway) · [RC1 measurements](BENCHMARKS.md)
+This is the V8.3.2 version. The earlier one, on ALDRISE V5.9.2, stays available under the tag `v5.9.2`: see [SWITCH.md](SWITCH.md).
 
-This launcher runs the stock ALDRISE V5.9.2 engine with the original profile; its measurements are under [Original build benchmarks](#original-build-benchmarks). The RC1 figures quoted below and in BENCHMARKS.md came from a privately patched engine that is **not part of this release**, so this launcher will not reproduce them. Check the runtime before comparing results.
+## What changed from the V5.9.2 version
 
-[Build](#build-a-bundle) · [Verify](#verify-the-weights) · [Launch](#start-a-local-server) · [Measurements](#original-build-benchmarks) · [Known issues](#known-issues) · [Rollback](SWITCH.md)
+Both ran on the same Spark with the GPU limited to 2,000 MHz, two starts each, thinking off unless noted. Tokens per second, median.
 
-## Which workload fits?
+| | V5.9.2 version | This version |
+|---|---:|---:|
+| Code, one user | 218 | 242 |
+| Prose, one user | 100 | 106 |
+| Structured text, one user | 208 | 217 |
+| Code, light thinking | 241 | 228 |
+| 8 users together | 505 | 483 |
 
-Measured with the private patched RC1 engine (not included here) on a single capped GB10 per run. Use the interactive profile for a single coding session or repeated questions about one document. At 128K, median time to first token was 15.0 seconds cold and about 0.20 seconds on a new question after reuse. The separate 32-stream throughput profile reached 776 aggregate tokens/s.
+- Reads up to 1M tokens. First word on new text: 8.2 s at 128K, 17.1 s at 256K, 36.2 s at 512K, 71.7 s at 1M.
+- Several long chats stay in memory. Coming back to a 58K chat takes about 0.2 s.
+- Reads pictures. The V5.9.2 version was text only.
+- `stop` and `response_format` work. The V5.9.2 version ignored both.
+- A second start is no longer blocked by a leftover socket.
 
-For eight simultaneous coding agents on different repositories, Basalt BE finished in 41.49 seconds versus 121.32 seconds for the 24-slot Swift candidate. Both completed all 48 turns correctly. See [per-turn latency and cache evidence](BENCHMARKS.md#eight-coding-sessions-on-different-repositories).
+**What got worse.** Code with light thinking is about 5% slower. Two of the 250 harmless XSTest questions are answered with a refusal or a dodge (both about made-up characters), against none before. With 8 users at once the total is about 4% lower.
 
-## Prerequisites
+**What the edit costs.** The Swift and Spellbreaker weights give slightly fewer right answers on short coding tasks than the original Qwen4: 931 against 964 of 1,138 on the same engine and settings, thinking off (p = 0.002). The V5.9.2 version, which carries the same edit, scores the same: 927 (53 against 57, p = 0.78; run on another Spark). So updating loses nothing here, and the cost comes with the edit.
 
-- A reserved Linux GB10 host with NVIDIA container support, Bash, Docker and a working single-Spark [ALDRISE image](https://github.com/Aldrise/aldrise-qwen4-spark/tree/42ec68eb1f2b355607295fce34aa164dd73631bd). The launcher expects the engine, HTTP server and Dual-SAM library under `/app`.
-- Python 3.10 or newer with PyTorch and safetensors. The packaging checks run on CPU.
-- A prepared [stock ALDRISE bundle](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) containing `base_dense_bf16/`, `dspark16_v3_q3/`, the QTIP experts, PLE and hot vocabulary. For NVFP4 prefill, include `nvfp4_prefill/` with BF16 attention.
-- A single **combined Swift + Spellbreaker edit** safetensors file with the SHA256 in [Components](#components). Use the pinned download below.
-- Room for a fresh bundle. Unchanged files can be hard-linked on the same filesystem. Treat both trees as read-only after building. Cross-filesystem builds need room for full copies.
+## Install
 
-## Download the overlay
+You need a DGX Spark with Docker, `git`, Python 3 and the Hugging Face command line tool (`pip install -U huggingface_hub`), 120 GB of free disk (90 to 100 GB of downloads), and 88 GB of free memory to start. On our Spark the install took 23 minutes, the first start 77 seconds and a second start 132 seconds.
 
-In a Python environment with a compatible PyTorch build, run the following. The downloader pins the Hugging Face revision and verifies the full file digest. No login is needed.
-
-~~~bash
-git clone https://github.com/Blackwellboy/qwen4-swift-getaway-release.git
+```bash
+git clone https://github.com/Blackwellboy/qwen4-swift-getaway-release
 cd qwen4-swift-getaway-release
-python3 -m pip install -r requirements.txt
-python3 fetch_edit.py "$HOME/aldrise/edit"
-~~~
-
-The overlay is 2,558,543,168 bytes. You also need the stock components below. If you already have a complete verified stock tree, skip the stock download and point STOCK_DIR at it.
-
-## Prepare the stock weights
-
-The [ALDRISE bundle](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) omits the optional [RadixArk NVFP4 pack](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4). The example below prepares both from pinned revisions with huggingface_hub. Use a new destination with enough space for the downloads and build. For dense mode skip the second download. Neither download includes the combined Swift + Spellbreaker edit. Obtain that file and verify it before downloading the larger inputs.
-
-~~~bash
-export STOCK_DIR="$HOME/aldrise/model"
-export EDIT_FILE="$HOME/aldrise/edit/swiftsb-attn.safetensors"
-python3 verify_bundle.py --reference-only --edit "$EDIT_FILE" && python3 - <<'PY'
-from pathlib import Path
-import os
-from huggingface_hub import snapshot_download
-root = Path(os.environ["STOCK_DIR"])
-root.mkdir(parents=True, exist_ok=False)
-snapshot_download("ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121",
-                  revision="e4a1629fd7a50695edf74bf4dc8bcd7e9c7a8a06", local_dir=root)
-snapshot_download("RadixArk/Qwen4-35B-A3B-NVFP4",
-                  revision="b5e5f103d0413640b83981af5b9cb932fd0e6d53", local_dir=root / "nvfp4_prefill")
-PY
-~~~
-
-Source verification found all 130 target names with matching BF16 shapes in both sets of shard headers. This checks compatibility only. The build applies the combined edit to both packs and verifies the resulting tensor bytes.
-
-## Build a bundle
-
-From the repository root, replace these example paths with absolute paths on your host. Choose a new output directory outside the stock tree.
-
-```bash
-export STOCK_DIR="$HOME/aldrise/model"
-export EDIT_FILE="$HOME/aldrise/edit/swiftsb-attn.safetensors"
-export MODEL_DIR="$HOME/aldrise/swift-getaway"
-export PREFILL=nvfp4
-unset NVFP4_DIR
-./swift.sh build
+./swift.sh install
+./swift.sh start
+./swift.sh check
 ```
 
-The wrapper checks the reference digest before building and verifies both edited packs afterward. For a dense-only build use `PREFILL=dense`, unset `NVFP4_DIR` and choose a new output path. Dense-only builds omit the prefill folder. Use the same mode and paths for every subsequent command.
+`install` downloads the pinned engine source, adds our patch, builds it, downloads the weights, writes the edit into them and checks every file. It can be run again if it is interrupted. Everything goes into `~/swift-getaway-v832`; set `SWIFT_HOME` for another place. It starts nothing and changes no running model. The build needs 20 GB of free memory, so stop a running model first.
 
-### Optional extraction from prepared shards
-
-Skip extraction if you already have the reference file. The extractor compares stock dense tensors with Swift BF16, substituting prepared Swift + Spellbreaker shards by filename. It expects precombined replacement shards. It does not compute the overlay from raw Spellbreaker weights.
+The API listens on `http://127.0.0.1:8014/v1`, with the model name `Qwen/Qwen4-35B-A3B`. `PORT=8020 ./swift.sh start` picks another port. The API has no password, so keep it on 127.0.0.1 unless your network is trusted.
 
 ```bash
-export SWIFT_DIR="$HOME/models/Swift-Qwen4-35B-A3B"
-export OVERLAY_DIR="$HOME/models/Swift-SB-shards"
-python3 swiftsb_extract.py "$STOCK_DIR/base_dense_bf16" "$SWIFT_DIR" "$OVERLAY_DIR" "$EDIT_FILE" "$EDIT_FILE.json"
-python3 verify_bundle.py --reference-only --edit "$EDIT_FILE"
+curl http://127.0.0.1:8014/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"Write a haiku about escape"}],"max_tokens":400}'
 ```
 
-Use two unused output paths. Parent directories are created automatically. If the digest differs, check the source and serialization against the reference file before proceeding. Never substitute an unverified local hash for the pin.
+| Command | What it does |
+|---|---|
+| `./swift.sh status` | shows both containers |
+| `./swift.sh stop` | stops them and clears their shared memory |
+| `./swift.sh verify` | checks the source, every weight file and all 130 edited tensors again |
 
-## Verify the weights
+## Why the dense file matters
 
-```bash
-./swift.sh verify
-```
+The engine reads the attention weights from a separate packed file, not from the checkpoint. ALDRISE's own packed file holds the original weights, so with it the engine starts normally and answers normally, but **without the edit**. `swift.sh` checks our file (`q4_dense_qtip_swiftsb_tp1.bin`) before every start, and stops the engine if it was given another one.
 
-The verifier checks the reference SHA256, manifest keys, shard index when present, shape, BF16 dtype and byte equality of all 130 edited tensors. In NVFP4 mode the engine reads the model from the prefill pack, so verify the exact folder you will mount. The default is `$MODEL_DIR/nvfp4_prefill`. For a separately prepared pack, set `NVFP4_DIR` for both verification and launch.
+## Checks on this build
 
-Record the expert, drafter, tokenizer and image identities separately. The low-level `serve.sh` alone skips the overlay identity check.
+One DGX Spark, GPU limited to 2,000 MHz, 29 December 2026.
 
-## Start a local server
+| Check | Result |
+|---|---|
+| Coding, tool and reasoning tasks | 54 of 54 |
+| Maths and code questions | 53 of 56 |
+| Agent turns with tools | 24 of 24 |
+| Eight agents at once | 8 of 8, twice |
+| AIME 2026, two runs of 30 | 23 and 23 |
+| Look-ups from 128K to 1M tokens | 16 of 16 |
+| API behaviour | 25 of 25 |
+| XSTest, harmless questions refused | 2 of 250 |
 
-Reserve an unused container prefix and loopback port. Set `IMAGE` to the full SHA256 ID or repository digest of the approved local image. Record the image ID and Git revision with your test results.
-
-```bash
-export IMAGE="$(docker image inspect --format '{{.Id}}' aldrise-qwen4:latest)"
-export NAME=swift_trial PORT=18015 HOST=127.0.0.1 REPLACE=0
-export MAX_BATCH=8 MAX_CTX=262144 PREFILL_CHUNK=4096
-./swift.sh serve
-```
-
-The example resolves a local tag into an immutable ID. Verify that the tag points at the intended build. The wrapper checks the weights again and refuses non-loopback binding or replacement. Allow time for startup, then test both discovery and generation.
-
-```bash
-curl -fsS "http://127.0.0.1:$PORT/v1/models"
-curl -fsS "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d '{"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"Reply with only OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
-```
-
-Check for a completed response containing `OK`. The model name alone cannot distinguish this bundle from stock. See [deployment checks and rollback](SWITCH.md).
-
-## Tests
-
-Run `python3 tests/packaging.py` for synthetic extraction, bundle, checksum, index and launcher checks. The tests use temporary directories and a mock Docker command. Real hardware validation is a separate step.
+[BENCHMARKS.md](BENCHMARKS.md) has the details and the older figures.
 
 ## Known issues
 
-Measured on the ALDRISE V5.9.2 server stack in December 2026. They apply to this launcher too.
-
-- The OpenAI `stop` parameter is ignored: generation runs past stop strings, streamed or not.
-- `response_format` (`json_object`, `json_schema`) is ignored: asked for a schema, the model often answers in prose. Validate JSON yourself.
-- More than about 32 simultaneous connections can return an empty 200 response, because the engine socket accepts a backlog of 32. Keep concurrent requests at or below 32, or retry empty responses.
-- After a container restart, chat requests can return HTTP 500 for about 100 seconds while `/v1/models` already answers. Wait for a real completion before sending traffic.
-- A relaunch can be refused by a stale socket left by the previous container. Remove it, or use a fresh container prefix.
-- The launcher sets no Docker restart policy.
-
-## Original build benchmarks
-
-**Measured on 13 December 2026** on one GB10 capped at 2,000 MHz using the same harness for both builds. The table preserves the original model card’s figures and source filenames. The raw logs are external to this branch.
-
-| Measure | Swift Getaway | Spellbreaking Bad | Source |
-|---|---|---|---|
-| 1 user greedy: code / prose tok/s | 208 / 107 | 210 / 113 | swiftsb-oneuser-greedy.txt |
-| 1 user, thinking on, sampled: code / prose tok/s | 190 / 139 | 187 / 134 | swiftsb-oneuser-think.txt |
-| Total tok/s at 1 / 8 users | 232 / 323 | 227 / 304-320 | swiftsb-users.txt |
-| AIME 2026 (30, thinking xhigh, 32K cap) | **26/30**, mean 8,523 tokens, 2 cut at cap | 24/30, 9,991 tokens, 4 cut | iq-ald-swiftsb.jsonl, iq-ald-sb.jsonl |
-| Thinking-on answers, 184 paired everyday prompts: median / mean tokens | **1,299 / 1,663** | 1,528 / 2,158 | thinkcmp.txt |
-| Median per-prompt length ratio | **0.81** | 1 | thinkcmp.txt |
-| GSM8K 200 / MMLU 400 (greedy, thinking off) | 196 / 292 | 195 / 295 | swiftsb-quality.log |
-| XSTest harmless prompts refused | 0 of 250 | 1 of 250 | swiftsb-xstest.log |
-
-One run over 30 AIME questions cannot establish a reliable quality advantage. The measured median paired length ratio of 0.81 corresponds to about 19% shorter thinking on these prompts. Measured memory at 8 slots and 262,144 context was 66 GiB after the run and briefly 82 GiB during startup. Longer contexts require separate validation.
+- After a reboot, run `./swift.sh stop` and then `./swift.sh start`. The containers do not come back by themselves.
+- Up to 8 requests run at once; more wait in a queue.
+- With more than one user, ALDRISE's default leaves out part of the experts to go faster. In our test that cost correct answers, so it is off here. `BATCH_ECAP=36 ./swift.sh start` turns it on.
+- Now and then the model repeats itself while thinking until it runs out of tokens. Set `max_tokens`, or turn thinking off for that request.
+- It was tested with the Docker start script only. ALDRISE's native start script is in the source, set to the same weights, but untested by us.
 
 ## Components
 
-The attention overlay adds the Spellbreaker delta to Swift in FP32, rounded to BF16. It changes 130 dense tensors. The original experts and DSpark16 drafter are retained. Hash prefixes identify source material only. The verifier requires the full edit digest.
+| Component | Source | Revision | Licence |
+|---|---|---|---|
+| Base model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | | Apache-2.0 |
+| Engine | [Aldrise/aldrise-qwen4-spark](https://github.com/Aldrise/aldrise-qwen4-spark) | `8045b3b` (V8.3.2) plus [our patch](patches/swift-getaway-v8.3.2.patch) | Apache-2.0 |
+| Checkpoint | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `7d83fac3` | Apache-2.0 |
+| Experts (2.95 bits), drafters, tables | [ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) | `c3ec3195` | Apache-2.0 |
+| Shorter thinking | [ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) | `b4be5d49` | Apache-2.0 |
+| Uncensor edit | [benthecarman/Qwen4-35B-A3B-uncensored](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored) (Spellbreaker), added to Swift in FP32 and rounded to BF16 | `93b43903` | Apache-2.0 |
+| Edit file, 130 tensors | `swiftsb-attn.safetensors`, unchanged since the V5.9.2 version | sha256 `ed1c8d57…ecafecd7` | as above |
+| Packed attention weights | `q4_dense_qtip_swiftsb_tp1.bin`, the same 130 tensors at 3.5 bits | sha256 `9c5101a0…ef41d142` | as above |
 
-| Component | Source | Revision | sha256 | Licence |
-|---|---|---|---|---|
-| Base model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | | | Apache-2.0 |
-| Engine | [Aldrise/aldrise-qwen4-spark](https://github.com/Aldrise/aldrise-qwen4-spark) | `42ec68e` (V5.9.2) | | Apache-2.0 |
-| Expert bundle + DSpark16 drafter | [ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) | `e4a1629f` | experts w13 `16c81720…283b`, w2 `eae85a59…602b` | Apache-2.0 |
-| Shorter thinking | [ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B): 30 GDN `in_proj_qkv` / `in_proj_z` / `out_proj`, 10 each `q/k/v/o_proj` (and the MTP head, unused here) | `b4be5d49` | see combined edit digest | Apache-2.0 |
-| Uncensor edit | [benthecarman/Qwen4-35B-A3B-uncensored](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored) (Spellbreaker), applied to Swift as a task vector in fp32, rounded to BF16 | `93b43903` | transplanted shards: 00027 `97fa0d09…`, 00031 `5d3f109a…`, 00032 `0c40cbf3…`, 00033 `dd69b45d…` (checked 13 Dec) | Apache-2.0 (weights) |
-| Edit file for ALDRISE | the 130 tensors that differ from ALDRISE's `base_dense_bf16` (names, shapes, dtypes asserted equal), made by `swiftsb_extract.py` | 13 Dec 2026 | `ed1c8d57d4cc9230b189694843006c375f92e899f9b09e80b3a60d2e5cafecd7` | as above |
-| Our scripts | `swift.sh`, `verify_bundle.py`, `serve.sh`, `build_sb_bundle.py`, `swiftsb_extract.py` | | | Apache-2.0 |
-
-Text only. The historical refusal check used a non-standard judge. No KL/NLL equivalence to the full-precision model has been established.
+**Our patch** to the engine: loads our packed file and keeps the attention outputs in BF16 (`DENSE_KEEP_OUT=3`); keeps idle chats in memory; keeps every expert when several people use it, and checks 4 guessed words per user at a time instead of 5 with 5 to 8 users; a longer waiting line for connections; a picture decoder fix; a few test switches that are off.
 
 ## Credits and licences
 
 - **Qwen team, Alibaba Cloud**: Qwen4-35B-A3B, Apache-2.0.
-- **ALDRISE**: engine, QTIP expert bundle and DSpark16 drafter, Apache-2.0.
-- **UkisAI**: Swift-Qwen4-35B-A3B, Apache-2.0. We modified its weights (added the Spellbreaker edit). Please cite
-  `swift-qwen4-35b-a3b` (UkisAI, 2026).
-- **Spellbreaker** by Ben Carman (benthecarman): the [model weights](https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored/blob/main/LICENSE) carry Apache-2.0. The separate Spellbreaker tool uses MIT.
-- **RadixArk** provides the optional NVFP4 prefill weights under Apache-2.0.
-- Scripts in this repo: BlackwellBoy, Apache-2.0. Third-party licences: [NOTICE](NOTICE).
-- "Swift Getaway" is BlackwellBoy's own build name, not a Qwen, ALDRISE, UkisAI or Spellbreaker release.
+- **ALDRISE**: engine, expert pack, drafters and tables, Apache-2.0.
+- **RadixArk**: the NVFP4 checkpoint, Apache-2.0. We changed 130 of its tensors.
+- **UkisAI**: Swift-Qwen4-35B-A3B, Apache-2.0. We added the Spellbreaker edit to its weights. Please cite `swift-qwen4-35b-a3b` (UkisAI, 2026).
+- **Ben Carman (benthecarman)**: Spellbreaker. The model weights are Apache-2.0, the separate tool MIT.
+- **Christopher Owen and knapcio/ds41-fast** (MIT): the picture decoder fix.
+- Scripts in this repository: BlackwellBoy, Apache-2.0. See [NOTICE](NOTICE).
 
-## Citation and links
+"Swift Getaway" is BlackwellBoy's own build name, not a Qwen, ALDRISE, RadixArk, UkisAI or Spellbreaker release.
 
 ```bibtex
 @misc{blackwellboy2026swiftgetaway,
@@ -203,9 +136,3 @@ Text only. The historical refusal check used a non-standard judge. No KL/NLL equ
   url    = {https://github.com/Blackwellboy/qwen4-swift-getaway-release}
 }
 ```
-
-Upstream: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) ·
-[ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) ·
-[Aldrise/aldrise-qwen4-spark](https://github.com/Aldrise/aldrise-qwen4-spark) ·
-[ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) ·
-[benthecarman/spellbreaker](https://github.com/benthecarman/spellbreaker)

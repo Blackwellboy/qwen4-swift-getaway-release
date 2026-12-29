@@ -7,12 +7,16 @@ following works, each under its own licence:
 - Qwen4-35B-A3B, Copyright Alibaba Cloud (Qwen team). Apache License 2.0. https://huggingface.co/Qwen/Qwen4-35B-A3B
 - Qwen4-35B-A3B-uncensored weights by Ben Carman (benthecarman). Apache License 2.0.
   https://huggingface.co/benthecarman/Qwen4-35B-A3B-uncensored
-- Optional RadixArk NVFP4 prefill weights. Apache License 2.0. https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+- RadixArk NVFP4 checkpoint. Apache License 2.0. Modified: 130 attention tensors replaced. https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
 - Spellbreaker tool by Ben Carman (benthecarman). MIT License.
   https://github.com/benthecarman/spellbreaker
-- ALDRISE engine, QTIP expert bundle and DSpark16 drafter, Copyright 2026 Aldridge Research in Intelligent Systems
+- ALDRISE engine, QTIP expert pack, drafters and tables, Copyright 2026 Aldridge Research in Intelligent Systems
   Engineering (ALDRISE). Apache License 2.0. https://github.com/Aldrise/aldrise-qwen4-spark
 - Swift-Qwen4-35B-A3B, UkisAI. Apache License 2.0. https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B
   Modified: the Spellbreaker edit was applied to Swift's attention weights.
+- Picture decoder fix in patches/swift-getaway-v8.3.2.patch, from knapcio/ds41-fast (MIT License), found by
+  Christopher Owen. https://github.com/knapcio/ds41-fast
+
+The ALDRISE engine source is changed by patches/swift-getaway-v8.3.2.patch.
 
 Modifications: the weights were edited and repacked by BlackwellBoy as described in README.md. Licence texts: see each project's repository.
