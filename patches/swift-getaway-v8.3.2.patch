@@ -1,0 +1,320 @@
+diff --git a/scripts/start_aldrise_v8.sh b/scripts/start_aldrise_v8.sh
+index c7c132d..e8444ad 100755
+--- a/scripts/start_aldrise_v8.sh
++++ b/scripts/start_aldrise_v8.sh
+@@ -5,7 +5,7 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+ fail() { echo "ALDRISE: $*" >&2; exit 1; }
+ usage() {
+   echo 'Usage: scripts/start_aldrise_v8.sh [--check] [--verify-hashes]'
+-  echo 'Environment: KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 VERIFY_HASHES=0|1'
++  echo 'Environment: KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 DENSE_QTIP_FILE=<name.bin> VERIFY_HASHES=0|1'
+ }
+ check=0
+ verify_hashes=${VERIFY_HASHES:-0}
+@@ -46,8 +46,10 @@ topk=${MOE_DECODE_TOPK:-12}
+ # An explicit Top-8 selection needs no phase switching.
+ think_only=${MOE_DECODE_THINKING_ONLY:-$((topk == 12))}
+ hot32k=${HOT32K:-1}
+-keep_out=${DENSE_KEEP_OUT:-0}
++keep_out=${DENSE_KEEP_OUT:-3}
+ [[ $keep_out =~ ^[0-5]$ ]] || fail 'DENSE_KEEP_OUT must be an integer from 0 to 5'
++dense_qtip_file=${DENSE_QTIP_FILE:-q4_dense_qtip_swiftsb_tp1.bin}
++[[ $dense_qtip_file =~ ^[A-Za-z0-9._-]+$ ]] || fail 'DENSE_QTIP_FILE must be a plain filename under QUANT_CAL'
+ [[ $think_only == 0 || $think_only == 1 ]] || fail 'MOE_DECODE_THINKING_ONLY must be 0 or 1'
+ [[ $hot32k == 0 || $hot32k == 1 ]] || fail 'HOT32K must be 0 or 1'
+ (( !think_only || topk == 12 )) || fail 'Thinking-only routing requires MOE_DECODE_TOPK=12'
+@@ -56,7 +58,7 @@ keep_out=${DENSE_KEEP_OUT:-0}
+ # To enable: export Q4_THINK_BUDGET_CAP=1 and optionally Q4_MAX_THINK_TOKS=1024
+ # before invoking this launcher; these overrides are forwarded to the engine.
+ overrides=("Q4_RC20_FP8_QSA=$mirror")
+-for name in Q4_ARCHIVE_MAX_MB Q4_SKIP_MISS_ARCHIVE Q4_VMM_RELEASE_ON_FINISH Q4_ARCHIVE_MAX_SLOTS Q4_ARCHIVE_SNAPS_KEEP Q4_SLOT_SNAPS Q4_KV_RECLAIM_MIN_AVAIL_MB Q4_KV_RECLAIM_MIN_TOKENS Q4_KV_RECLAIM_POLL_MS Q4_SHORT_BESIDE_PREFILL Q4_TOK_LP_EVERY Q4_DISAGG_MIN_M Q4_PF_NVFP4_MASK Q4_PF_NVFP4_MIN Q4_PF_NVFP4_SKIP_EARLY Q4_PF_NVFP4_SKIP_LATE Q4_W22_ORDERED_PF Q4_V81_SINGLETON Q4_W82_FUSED_SHORTLIST Q4_W18_RTE_LOG Q4_MAX_THINK_TOKS Q4_THINK_BUDGET_CAP Q4_THINK_LOOP_BREAK Q4_W10_GDN_PIPE; do
++for name in Q4_BATCH8_MB Q4_BATCH_DSPARK_VSUB Q4_PF_POST_SNAP Q4_ARCHIVE_MAX_MB Q4_SKIP_MISS_ARCHIVE Q4_VMM_RELEASE_ON_FINISH Q4_ARCHIVE_MAX_SLOTS Q4_ARCHIVE_SNAPS_KEEP Q4_SLOT_SNAPS Q4_KV_RECLAIM_MIN_AVAIL_MB Q4_KV_RECLAIM_MIN_TOKENS Q4_KV_RECLAIM_POLL_MS Q4_SHORT_BESIDE_PREFILL Q4_TOK_LP_EVERY Q4_DISAGG_MIN_M Q4_PF_NVFP4_MASK Q4_PF_NVFP4_MIN Q4_PF_NVFP4_SKIP_EARLY Q4_PF_NVFP4_SKIP_LATE Q4_W22_ORDERED_PF Q4_V81_SINGLETON Q4_W82_FUSED_SHORTLIST Q4_W18_RTE_LOG Q4_MAX_THINK_TOKS Q4_THINK_BUDGET_CAP Q4_THINK_LOOP_BREAK Q4_W10_GDN_PIPE Q4_PF_SNAP_TAIL; do
+   if [[ -v $name ]]; then
+     [[ ${!name} =~ ^[0-9]+$ ]] || fail "Invalid value for $name"
+     overrides+=("$name=${!name}")
+@@ -96,15 +98,15 @@ echo "KV=$kv mirror=$mirror experts=$variant topk=$topk thinking_only=$think_onl
+ if ((check)); then exit 0; fi
+ 
+ # No process or container is replaced. On startup failure remove only our own IDs.
+-engine=aldrise_v81_engine
+-http=aldrise_v81_http
++engine=swift_getaway_engine
++http=swift_getaway_http
+ docker image inspect "$image" >/dev/null
+ for name in "$engine" "$http"; do
+   if docker container inspect "$name" &>/dev/null; then fail "Container $name already exists"; fi
+ done
+ listeners=$(ss -Hlt "sport = :$port")
+ [[ -z $listeners ]] || fail "Port $port is in use"
+-runtime=$(mktemp -d /dev/shm/aldrise-v81.XXXXXXXX)
++runtime=$(mktemp -d /dev/shm/swift-getaway.XXXXXXXX)
+ sock=$runtime/engine.sock
+ echo "Runtime directory $runtime"
+ cp "$cal/q4_lt_algos_sm121.bin" "$runtime/"
+@@ -134,12 +136,12 @@ engine_id=$(docker create --name "$engine" "${common[@]}" --ulimit memlock=-1:-1
+   --entrypoint /usr/bin/taskset "$image" -c 5-9,15-19 /engine/q4_engine \
+   --model "$model" --cache-dir "$runtime" --tp 1 --threads 10 \
+   --max-ctx 1048576 --max-batch 8 --prefill-chunk 8192 \
+-  --dense-mode fp8 --no-qtip-short-prefill --dense-qtip /cal/q4_dense_qtip_allk7_tp1.bin \
++  --dense-mode fp8 --no-qtip-short-prefill --dense-qtip "/cal/$dense_qtip_file" \
+   --gdn-treewy \
+   --ple-4bit /cal/q4_ple_4bit_tp1.bin --disagg-nvfp4-prefill --moe-qtip-safe25b \
+   --moe-qtip-w13 "/cal/$w13" --moe-qtip-w2 "/cal/$w2" \
+   --judge-max-bridges 0 --l2-pin --cuda-graph --rsm standard \
+-  --batch-ecap "${BATCH_ECAP:-36}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
++  --batch-ecap "${BATCH_ECAP:-0}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
+   --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
+   --sam-lib /engine/libdual_sam_v2.so --sam-bypass-m 160 --sam-min-match 9 \
+   --template-sam-corpus /cal/q4_slot_sam_corpus_v4_clean.ssam3 \
+@@ -174,7 +176,7 @@ for ((n=0; n<180; n++)); do
+     docker logs "$http_id" > "$runtime/http-start.log" 2>&1
+     grep -F 'Preloaded Qwen4ExpVisionModel on cuda:0' "$runtime/http-start.log"
+     # GB10 uses one physical pool for the page cache and resident weights.
+-    python3 -IB - "$repo/scripts" "$cal" "$mount" "$snapshot" "$hot32k" "$w13" "$w2" <<'PYTHON'
++    python3 -IB - "$repo/scripts" "$cal" "$mount" "$snapshot" "$hot32k" "$w13" "$w2" "$dense_qtip_file" <<'PYTHON'
+ """Ask Linux to reclaim clean read-ahead for these loaded weights only."""
+ import json
+ import os
+@@ -184,7 +186,10 @@ sys.path.insert(0, sys.argv[1])
+ from check_v8_assets import check_file, selected_files
+ 
+ cal, mount, model = [Path(p).resolve(strict=True) for p in sys.argv[2:5]]
+-names = selected_files(*sys.argv[5:])
++names = selected_files(*sys.argv[5:8])
++custom_dq = sys.argv[8]
++if custom_dq not in names:
++    names.append(custom_dq)
+ files = [(cal, cal / f) for f in names]
+ shards = sorted(set(json.loads((model / "model.safetensors.index.json").read_text())["weight_map"].values()))
+ files += [(mount, model / s) for s in shards]
+diff --git a/scripts/start_aldrise_v82_native.sh b/scripts/start_aldrise_v82_native.sh
+index 8786529..a27609a 100755
+--- a/scripts/start_aldrise_v82_native.sh
++++ b/scripts/start_aldrise_v82_native.sh
+@@ -7,7 +7,7 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+ fail() { echo "ALDRISE-V8.3: $*" >&2; exit 1; }
+ usage() {
+   echo 'Usage: scripts/start_aldrise_v82_native.sh [start|stop|--check|--verify-hashes]'
+-  echo 'Environment: PORT=8014 HOST=127.0.0.1 KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5'
++  echo 'Environment: PORT=8014 HOST=127.0.0.1 KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 DENSE_QTIP_FILE=<name.bin>'
+ }
+ 
+ ACTION="start"
+@@ -73,7 +73,9 @@ topk=${MOE_DECODE_TOPK:-12}
+ [[ $topk == 8 || $topk == 12 ]] || fail "MOE_DECODE_TOPK must be 8 or 12"
+ think_only=${MOE_DECODE_THINKING_ONLY:-$((topk == 12))}
+ hot32k=${HOT32K:-1}
+-keep_out=${DENSE_KEEP_OUT:-0}
++keep_out=${DENSE_KEEP_OUT:-3}
++dense_qtip_file=${DENSE_QTIP_FILE:-q4_dense_qtip_swiftsb_tp1.bin}
++[[ $dense_qtip_file =~ ^[A-Za-z0-9._-]+$ ]] || fail "DENSE_QTIP_FILE must be a plain filename under QUANT_CAL"
+ host=${HOST:-127.0.0.1}
+ 
+ [[ -x "$bin/q4_engine" && -f "$bin/libdual_sam_v2.so" && -x "$bin/q4_http" ]] || fail "Build first with make -j4"
+@@ -124,12 +126,12 @@ if ((hot32k)); then policy+=(--lm-pass1-1bit --lm-hot-vocab "$cal/vocab_q4_32768
+ nohup taskset -c 5-9,15-19 "$bin/q4_engine" \
+   --model "$model" --cache-dir "$runtime" --tp 1 --threads 10 \
+   --max-ctx 1048576 --max-batch 8 --prefill-chunk 8192 \
+-  --dense-mode fp8 --no-qtip-short-prefill --dense-qtip "$cal/q4_dense_qtip_allk7_tp1.bin" \
++  --dense-mode fp8 --no-qtip-short-prefill --dense-qtip "$cal/$dense_qtip_file" \
+   --gdn-treewy \
+   --ple-4bit "$cal/q4_ple_4bit_tp1.bin" --disagg-nvfp4-prefill --moe-qtip-safe25b \
+   --moe-qtip-w13 "$cal/$w13" --moe-qtip-w2 "$cal/$w2" \
+   --judge-max-bridges 0 --l2-pin --cuda-graph --rsm standard \
+-  --batch-ecap "${BATCH_ECAP:-36}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
++  --batch-ecap "${BATCH_ECAP:-0}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
+   --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
+   --sam-lib "$bin/libdual_sam_v2.so" --sam-bypass-m 160 --sam-min-match 9 \
+   --template-sam-corpus "$cal/q4_slot_sam_corpus_v4_clean.ssam3" \
+@@ -164,13 +166,13 @@ for ((n=0; n<60; n++)); do
+   if curl --noproxy '*' -fsS --max-time 2 "http://$probe:$port/health" >/dev/null 2>&1; then
+     # GB10 shares one 128 GiB UMA pool across Linux page cache and CUDA allocations;
+     # immediately evict clean read-ahead pages for the loaded weights and sidecars.
+-    python3 -IB - "$model" "$cal" "$w13" "$w2" "$cpp" "$web" "$text" "$go" <<'PYTHON' || true
++    python3 -IB - "$model" "$cal" "$w13" "$w2" "$dense_qtip_file" "$cpp" "$web" "$text" "$go" <<'PYTHON' || true
+ import glob, os, sys
+-model, cal, w13, w2, *dspark_dirs = sys.argv[1:]
++model, cal, w13, w2, dense_qtip, *dspark_dirs = sys.argv[1:]
+ targets = sorted(glob.glob(os.path.join(model, "model-*.safetensors")))
+ for name in [
+     w13, w2,
+-    "q4_dense_qtip_allk7_tp1.bin",
++    dense_qtip,
+     "q4_ple_4bit_tp1.bin",
+     "q4_lm_cert_pca32.bin",
+     "q4_lt_algos_sm121.bin",
+diff --git a/src/q4_engine.cu b/src/q4_engine.cu
+index 7a42d5c..03e45c3 100644
+--- a/src/q4_engine.cu
++++ b/src/q4_engine.cu
+@@ -15085,8 +15085,9 @@ struct Q4Engine {
+         // Cache only this one length per slot. Let the first call run eagerly
+         // so cuBLASLt sees every BF16 context shape before stream capture.
+         static const bool wide_post=w8c::env("Q4_W21_WIDE_POST")==1;
++        static const bool wide_post_ipc=w8c::env("Q4_W21_WIDE_POST_IPC")==1;
+         const bool full_copy=wide_post && !is_tree && !projected && !commit_gdn &&
+-            tp_size==1 && max_batch==1 && L_commit==w11_sam_policy.max_m;
++            tp_size==1 && (max_batch==1 || (wide_post_ipc && fixed_tree_ipc())) && L_commit==w11_sam_policy.max_m;
+         if (!use_cuda_graph || (L_commit > 32 && !full_copy)) {
+             enqueue_post_commit_c1_core(L_commit, is_tree, commit_gdn, projected);
+             return;
+@@ -19335,7 +19336,11 @@ struct Q4Engine {
+             w11sam::Step w11_step;
+             // Limit the query before bucket selection. A new match must first
+             // earn its wide replay by accepting 20 or more consecutive drafts.
+-            const int copy_limit=(is_stoch || !sl->sam_confirmed_rounds)?24:160;
++            static const int s_sam_copy_init_m = []() {
++                const char* e = getenv("Q4_SAM_COPY_INIT_M");
++                return e ? std::max(16, std::min(160, atoi(e))) : 24;
++            }();
++            const int copy_limit = is_stoch ? 24 : (!sl->sam_confirmed_rounds ? s_sam_copy_init_m : 160);
+             const bool w11_graph = w11_sam_graph_graft && enable_sam && (!is_stoch || point) && (use_tree || lev) &&
+                 tp_size==1 && d_w9_slots && w9_draft_fast && !w9_chain2 && !dspark_2pass &&
+                 (bs==24 || lev) && step_M>=8 && step_M<=32 && judge_max_bridges==0 && judge_direct_dz<=0 &&
+@@ -20356,10 +20361,21 @@ struct Q4Engine {
+             }
+             const bool do_compact = step_use_tree && (n_acc > 0) && (h_pin->vout[2] != 0);
+             const int L_commit = n_acc + 1;
++            static const int s_sam_confirm_min_acc = []() {
++                const char* e = getenv("Q4_SAM_CONFIRM_MIN_ACC");
++                return e ? std::max(8, std::min(64, atoi(e))) : 20;
++            }();
++            static const bool s_sam_fix_prompt_src = (w8c::env("Q4_SAM_FIX_PROMPT_SRC") == 1);
++            static const bool s_sam_edit_prof = (w8c::env("Q4_SAM_EDIT_PROF") == 1);
+             if (sam_bypass) {
+                 sl->sam_last_acc = n_acc;
+-                sl->sam_confirmed_rounds=(!is_stoch && n_acc>=20 && sam_bypass_src==1) ? 1 : 0;
++                const bool src_ok = (sam_bypass_src == 1) || (s_sam_fix_prompt_src && !w11_graph && sam_bypass_src == 0);
++                sl->sam_confirmed_rounds = (!is_stoch && n_acc >= s_sam_confirm_min_acc && src_ok) ? 1 : 0;
+                 sl->sam_last_source = sam_bypass_src;
++                if (s_sam_edit_prof) {
++                    fprintf(stderr, "[sam_edit_prof] step=%d pos=%d bypass=1 M=%d K=%d acc=%d src=%d conf=%d copy_lim=%d w11=%d\n",
++                            tr_stepidx, sl->pos, step_M, step_K, n_acc, sam_bypass_src, sl->sam_confirmed_rounds, copy_limit, int(w11_graph));
++                }
+                 static const int s_sam_commit_trace = []() { const char* e = getenv("Q4_SAM_TRACE"); return e ? atoi(e) : 0; }();
+                 if (s_sam_commit_trace > 0) {
+                     fprintf(stderr, "[dual-sam] COMMIT M=%d K=%d n_acc=%d src=%d conf=%d\n",
+@@ -20549,6 +20565,15 @@ struct Q4Engine {
+         for (auto* sl : active) M_b = std::min(M_b, max_ctx - sl->pos);
+         if (lp_only) M_b = 1;
+         const int K_b = M_b - 1;
++        static const int s_batch_prof_every = []() {
++            const char* e = getenv("Q4_BATCH_PROF");
++            return e ? std::max(0, atoi(e)) : 0;
++        }();
++        static uint64_t s_batch_prof_steps = 0;
++        if (s_batch_prof_every > 0 && (++s_batch_prof_steps % static_cast<uint64_t>(s_batch_prof_every)) == 0) {
++            fprintf(stderr, "[batch_prof] step=%llu B=%d M_b=%d rows=%d max_ver=%d qsa=%d\n",
++                    static_cast<unsigned long long>(s_batch_prof_steps), B, M_b, B * M_b, max_verify_rows, int(pre_any_qsa));
++        }
+ 
+         int j_ctx_b[ENG_MAX_BATCH];
+         float soft_beta_b[ENG_MAX_BATCH];
+@@ -21907,7 +21932,7 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
+     addr.sun_family = AF_UNIX;
+     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
+     if (bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { perror("bind unix"); exit(1); }
+-    if (listen(sfd, 16) != 0) { perror("listen unix"); exit(1); }
++    if (listen(sfd, 64) != 0) { perror("listen unix"); exit(1); }
+     fprintf(stderr, "[q4_engine] IPC server listening on %s (tp=%d, rank=%d, max_ctx=%d, Qwen4-35B-A3B ready!)\n",
+             sock_path.c_str(), eng.tp_size, eng.rank, eng.max_ctx);
+ 
+@@ -22256,7 +22281,8 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+         addr.sun_family = AF_UNIX;
+         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
+         if (bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { perror("bind unix"); exit(1); }
+-        if (listen(sfd, 32) != 0) { perror("listen unix"); exit(1); }
++        const int ipc_backlog = std::max(128, eng.max_batch * 2);
++        if (listen(sfd, ipc_backlog) != 0) { perror("listen unix"); exit(1); }
+         fprintf(stderr, "[q4_engine] Continuous-Batched IPC server listening on %s (tp=%d, max_batch=%d, Qwen4-35B-A3B ready!)\n",
+                 sock_path.c_str(), eng.tp_size, eng.max_batch);
+     } else {
+@@ -22776,8 +22802,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+             sl.vis_embeds_bf16 = std::move(req_vis_embeds);
+ 
+             const int P_cur = static_cast<int>(sl.prompt_ids.size());
+-            const bool can_coalesce_short = (eng.tp_size == 1 && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
+-                                             !sl.want_prompt_logprobs && !sl.want_first_logprobs && !sl.has_vision && P_cur <= 1024 &&
++            static const int s_ragged_short_pf_max_tok = []() {
++                const char* e = getenv("Q4_RAGGED_SHORT_PF_MAX_TOK");
++                return e ? std::max(128, std::min(4096, atoi(e))) : 1024;
++            }();
++            const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
++                                             !sl.want_prompt_logprobs && !sl.want_first_logprobs && !sl.has_vision && P_cur <= s_ragged_short_pf_max_tok &&
+                                              P_cur <= eng.batch_prefill_limit());
+             if (can_coalesce_short) {
+                 pending_short_pf.push_back(&sl);
+diff --git a/src/third_party/stb_image.h b/src/third_party/stb_image.h
+index 9e65b83..44a29fc 100644
+--- a/src/third_party/stb_image.h
++++ b/src/third_party/stb_image.h
+@@ -2104,6 +2104,8 @@ static int stbi__build_huffman(stbi__huffman *h, int *count)
+    for (i=0; i < k; ++i) {
+       int s = h->size[i];
+       if (s <= FAST_BITS) {
++         // 255 is reserved as the fast-table sentinel; reject a 256-code <=FAST_BITS table cleanly.
++         if (i >= 255) return stbi__err("bad huffman table","Corrupt JPEG");
+          int c = h->code[i] << (FAST_BITS-s);
+          int m = 1 << (FAST_BITS-s);
+          for (j=0; j < m; ++j) {
+@@ -2206,7 +2208,8 @@ stbi_inline static int stbi__jpeg_huff_decode(stbi__jpeg *j, stbi__huffman *h)
+    c = ((j->code_buffer >> (32 - k)) & stbi__bmask[k]) + h->delta[k];
+    if(c < 0 || c >= 256) // symbol id out of bounds!
+        return -1;
+-   STBI_ASSERT((((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) == h->code[c]);
++   if (h->size[c] != k || (((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) != h->code[c])
++       return -1;
+ 
+    // convert the id to a symbol
+    j->code_bits -= k;
+@@ -5158,9 +5161,9 @@ static void stbi__de_iphone(stbi__png *z)
+ 
+ static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
+ {
+-   stbi_uc palette[1024], pal_img_n=0;
++   stbi_uc palette[1024] = {0}, pal_img_n=0;
+    stbi_uc has_trans=0, tc[3]={0,0,0};
+-   stbi__uint16 tc16[3];
++   stbi__uint16 tc16[3]={0};
+    stbi__uint32 ioff=0, idata_limit=0, i, pal_len=0;
+    int first=1,k,interlace=0, color=0;
+    stbi__context *s = z->s;
+diff --git a/unified_decode.env b/unified_decode.env
+index 5f640b5..9cef442 100644
+--- a/unified_decode.env
++++ b/unified_decode.env
+@@ -1,8 +1,9 @@
+ export Q4_ANTI_LOOP_LOCK=32
+-export Q4_ARCHIVE_MAX_MB=2048
++export Q4_ARCHIVE_MAX_MB=4096
+ export Q4_POST_ESCAPE_PP=1.40
+ export Q4_POST_ESCAPE_TOPK=40
+ export Q4_SOFT_LOOP_LOCK=16
++export Q4_ARCHIVE_SNAPS_KEEP=4
+ export Q4_ASTRA_IPC_TAPS=1
+ export Q4_ASYNC_PF_SH=0
+ export Q4_ATTN_SPLIT_PV=1
+@@ -50,7 +51,8 @@ export Q4_PF_NVFP4_SKIP_EARLY=0
+ export Q4_PF_NVFP4_SKIP_LATE=0
+ export Q4_PF_NVFP4_DIRECT_BF16=2
+ export Q4_PF_HC_NVFP4=0
+-export Q4_PF_POST_SNAP=1
++export Q4_PF_POST_SNAP=0
++export Q4_PF_SNAP_TAIL=256
+ export Q4_PF_PRECAPTURE=1
+ export Q4_PF_PRECAPTURE_REBAL=1
+ export Q4_PF_PRUNE_HC_ACT=1
+@@ -70,11 +72,12 @@ export Q4_QTIP_SK=2
+ export Q4_RAGGED_SHORT_PF=1
+ export Q4_BURST_WAIT_MS=3
+ export Q4_BURST_NEXT_MS=2
++export Q4_BATCH8_MB=4
+ export Q4_BATCH_DSPARK_VSUB=24576
+ export Q4_W82_FUSED_SHORTLIST=1
+ export Q4_SAM_CODE_MAX_M=160
+ export Q4_SAM_PF160_MOE=0
+-export Q4_SKIP_MISS_ARCHIVE=1
++export Q4_SKIP_MISS_ARCHIVE=0
+ export Q4_THINK_BS=0
+ export Q4_THINK_BUDGET_CAP=0
+ export Q4_THINK_LOOP_BREAK=0
