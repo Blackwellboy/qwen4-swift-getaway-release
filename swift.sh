@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Swift Getaway on ALDRISE V8.3.2, one DGX Spark.
-#   ./swift.sh install   source, build, weights, checks (about 25 minutes plus the download of 90 to 100 GB; can be run again after an interruption)
+#   ./swift.sh install   source, build, weights, checks (25 to 35 minutes with a fast connection, most of it the download of 90 to 100 GB and the build; can be run again after an interruption)
 #   ./swift.sh start     start the engine and the API on 127.0.0.1:8014
 #   ./swift.sh check     ask the running API one question
 #   ./swift.sh status | stop | verify
 # Settings: SWIFT_HOME (default ~/swift-getaway-v832), PORT, HOST, IMAGE
+#   FAST_START=0  don't keep the converted weights on disk (they take about 50 GB and make every start after the first one fast)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 root=${SWIFT_HOME:-$HOME/swift-getaway-v832}
@@ -14,7 +15,8 @@ engine=swift_getaway_engine http=swift_getaway_http
 src=$root/engine model=$root/model cal=$root/sidecars edit=$root/edit/swiftsb-attn.safetensors dense=q4_dense_qtip_swiftsb_tp1.bin
 ENGINE_URL=https://github.com/Aldrise/aldrise-qwen4-spark.git
 ENGINE_REV=8045b3b                       # V8.3.2
-ENGINE_TREE=7381ec363b183ec58de7933498d138885f7bafeb   # the source after our patch
+ENGINE_TREE=be9ba6e7dc1b12625f36ee10339e48dd85bc908e
+OLD_TREES="7381ec363b183ec58de7933498d138885f7bafeb"   # what earlier releases of this kit installed: `install` replaces it
 MODEL_REPO=RadixArk/Qwen4-35B-A3B-NVFP4 MODEL_REV=7d83fac3c8f038eebf69d6373e332853fb5001a7
 SIDE_REPO=ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121 SIDE_REV=c3ec3195aad055550da53d7508ea34936b79fd0b
 OUR_REPO=BlackwellBoy/Qwen4-35B-A3B-Swift-Getaway EDIT_REV=fd9f252c0fe13d21e770dceb9958f60cc2ff02f2
@@ -29,17 +31,26 @@ mem_gb(){ awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo; }
 exists(){ docker container inspect "$1" > /dev/null 2>&1; }
 
 get_source(){
-  if [[ ! -d $src/.git ]]; then
-    [[ ! -e $src ]] || die "$src exists and is not a checkout"
+  local old=""
+  if [[ -d $src/.git ]]; then
+    old=$(git -C "$src" write-tree)
+    if [[ " $OLD_TREES " == *" $old "* ]] && git -C "$src" diff --quiet; then
+      if exists "$engine" || exists "$http"; then die "this updates the engine: run ./swift.sh stop first"; fi
+      [[ ! -e $src-${old:0:8} ]] || die "$src-${old:0:8} is in the way: move or delete it, then run install again"
+    else old=""; fi
+  fi
+  if [[ -n $old || ! -d $src/.git ]]; then
+    [[ -n $old || ! -e $src ]] || die "$src exists and is not a checkout"
     rm -rf -- "$src.part"; git clone -q "$ENGINE_URL" "$src.part"
     git -C "$src.part" checkout -q --detach "$ENGINE_REV"
     (cd "$here/patches" && sha256sum --quiet -c SHA256SUMS)
     git -C "$src.part" apply --index "$here/patches/swift-getaway-v8.3.2.patch"
+    if [[ -n $old ]]; then mv -- "$src" "$src-${old:0:8}"; say "updating the engine; the earlier one is kept in $src-${old:0:8}"; fi
     mv -- "$src.part" "$src"
   fi
   check_source
 }
-check_source(){ [[ $(git -C "$src" write-tree) == "$ENGINE_TREE" ]] && git -C "$src" diff --quiet || die "the engine source in $src is not the expected one"; }
+check_source(){ [[ $(git -C "$src" write-tree) == "$ENGINE_TREE" ]] && git -C "$src" diff --quiet || die "the engine source in $src is not the one of this release: run ./swift.sh install, and if that stops here too, move $src away first"; }
 
 build(){
   if [[ -f $src/build/.done ]]; then return; fi
@@ -93,13 +104,14 @@ stop(){
 
 start(){
   [[ -f $src/build/.done && -f $model/.downloaded ]] || die "run ./swift.sh install first"
+  check_source
   if exists "$engine" || exists "$http"; then die "already there; use ./swift.sh status or ./swift.sh stop (after a reboot: stop, then start)"; fi
   is "$cal/$dense" "$DENSE_SHA" || die "the dense file is missing or wrong"
   [[ $port =~ ^[1-9][0-9]{0,4}$ ]] || die "PORT is not a number"
   docker image inspect "$image" > /dev/null 2>&1 || die "the image $image is missing: docker pull $image"
-  # Closed connections hold the port for up to a minute after a stop
+  # The same test as the API server's own: closed connections of an earlier run don't count, a program that listens does
   local told=0
-  for _ in $(seq 90); do python3 -I -c 'import socket,sys; socket.socket().bind((sys.argv[1], int(sys.argv[2])))' "$host" "$port" 2> /dev/null && break
+  for _ in $(seq 90); do python3 -I -c 'import socket,sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((sys.argv[1], int(sys.argv[2])))' "$host" "$port" 2> /dev/null && break
     [[ $told = 1 ]] || { say "port $port is still busy, waiting up to 90 seconds (normal right after a stop)"; told=1; }; sleep 1; done
   # Files still in the page cache use the same memory as the GPU, and a full cache can stop the engine from starting
   find "$model" "$cal" -type f -size +1M -print0 | python3 -I -c 'import os,sys
@@ -108,7 +120,15 @@ for p in sys.stdin.buffer.read().split(b"\0"):
         h = os.open(p, os.O_RDONLY); os.posix_fadvise(h, 0, 0, os.POSIX_FADV_DONTNEED); os.close(h)'
   local free; free=$(mem_gb); [[ $free -ge 88 ]] || die "$free GB of memory is free and the start needs 88; stop other models first"
   mkdir -p "$root/logs"
-  env MODEL_DIR="$model" QUANT_CAL="$cal" IMAGE="$image" PORT="$port" HOST="$host" bash "$src/scripts/start_aldrise_v8.sh" > "$root/logs/start.log" 2>&1 ||
+  local fast=""
+  if [[ ${FAST_START:-1} == 1 ]]; then
+    fast=$root/fastboot; mkdir -p "$fast"
+    if [[ ! -f $fast/weights.pack ]]; then
+      if [[ $(df -PB1G "$fast" | awk 'NR==2{print $4}') -ge 53 ]]; then say "first start: this one also saves the converted weights, so later starts are fast"
+      else say "less than 53 GB of disk is free, so the converted weights are not kept and every start converts them again"; fast=""; fi
+    fi
+  fi
+  env FASTBOOT_DIR="$fast" MODEL_DIR="$model" QUANT_CAL="$cal" IMAGE="$image" PORT="$port" HOST="$host" bash "$src/scripts/start_aldrise_v8.sh" > "$root/logs/start.log" 2>&1 ||
     { tail -5 "$root/logs/start.log" >&2; die "the start failed, see $root/logs/start.log"; }
   # Never report ready on weights without the edit
   docker inspect -f '{{join .Args " "}}' "$engine" | grep -qF -- "--dense-qtip /cal/$dense " || { stop; die "the engine did not get the edited dense file"; }
@@ -134,5 +154,5 @@ case ${1:-} in
     say "installed. Start it with ./swift.sh start";;
   verify|start|stop|check) "$1";;
   status) docker ps -a --filter "name=^swift_getaway_(engine|http)$" --format '{{.Names}}: {{.Status}}';;
-  *) sed -n '2,7p' "$0" | cut -c3- >&2; exit 2;;
+  *) sed -n '2,8p' "$0" | cut -c3- >&2; exit 2;;
 esac

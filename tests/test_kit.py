@@ -88,7 +88,7 @@ class Kit(unittest.TestCase):
         side = {"a.bin": b"a" * 9, "x_osaq10.bin": b"b", "y_mip1.bin": b"c"}
         (up / "SHA256SUMS.sidecars").write_text("".join(f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k, v in side.items()))
         (up / "file").write_text("old\n")
-        (up / "scripts/start_aldrise_v8.sh").write_text('mkdir -p "$STATE"; touch "$STATE/swift_getaway_engine" "$STATE/swift_getaway_http"\necho "$MODEL_DIR $QUANT_CAL $PORT $HOST"\n')
+        (up / "scripts/start_aldrise_v8.sh").write_text('mkdir -p "$STATE"; touch "$STATE/swift_getaway_engine" "$STATE/swift_getaway_http"\necho "$MODEL_DIR $QUANT_CAL $PORT $HOST"; echo "fast=$FASTBOOT_DIR" >> $LOG\n')
         def git(*a): return subprocess.run(["git", "-C", str(up), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
         git("init", "-q"); git("add", "-A"); git("commit", "-qm", "x"); rev = git("rev-parse", "HEAD")
         (up / "file").write_text("new\n"); (t / "kit/patches/swift-getaway-v8.3.2.patch").write_text(git("diff") + "\n")
@@ -131,6 +131,35 @@ class Kit(unittest.TestCase):
         self.assertIn("already there", self.sw("start", ok=False))
         self.sw("stop"); self.assertFalse((self.t / "state/swift_getaway_engine").exists())
         self.assertIn("ready", self.sw("start"))
+
+    def test_ready_made_weights(self):
+        self.sw("install"); fast = self.t / "home/fastboot"
+        def start(free, said, asked, **env):
+            (self.t / "bin/df").write_text(f"#!/bin/bash\nprintf 'x\\na b c {free}\\n'\n"); (self.t / "bin/df").chmod(0o755)
+            before = dict(self.env); self.env.update(env); out = self.sw("start"); self.env = before
+            self.assertEqual("first start" in out, said == "first", out); self.assertEqual("not kept" in out, said == "full", out)
+            self.assertIn(asked, (self.t / "log").read_text()); self.sw("stop"); (self.t / "log").write_text("")
+        start(53, "first", f"fast={fast}\n")
+        start(52, "full", "fast=\n")
+        (fast / "weights.pack").write_text("x")
+        start(1, "", f"fast={fast}\n")
+        start(500, "", "fast=\n", FAST_START="0")
+
+    def test_update_from_the_earlier_release(self):
+        kit = self.t / "kit/swift.sh"; new = kit.read_text(); patch = self.t / "kit/patches/swift-getaway-v8.3.2.patch"
+        self.sw("install"); old = re.search(r"\nENGINE_TREE=(\S+)", new)[1]
+        # the next release: another patch, and the tree of this one is a known earlier one
+        src = self.t / "home/engine"; (src / "file").write_text("newer\n"); g = lambda *a: subprocess.run(["git", "-C", str(src), *a], check=True, capture_output=True, text=True).stdout
+        g("add", "file"); tree = g("write-tree").strip(); text = g("diff", "--cached", "HEAD"); (src / "file").write_text("new\n"); g("add", "file")
+        patch.write_text(text); subprocess.run("sha256sum *.patch > SHA256SUMS", shell=True, cwd=patch.parent, check=True)
+        kit.write_text(re.sub(r'OLD_TREES="[^"]*"', f'OLD_TREES="x {old}"', new.replace(f"ENGINE_TREE={old}", f"ENGINE_TREE={tree}")))
+        self.assertIn("run ./swift.sh install", self.sw("start", ok=False))   # never the old engine under the new kit
+        (self.t / "state/swift_getaway_engine").touch(); self.assertIn("stop first", self.sw("install", ok=False)); self.sw("stop")
+        self.assertEqual((src / "file").read_text(), "new\n"); hf = (self.t / "log").read_text().count("hf ")
+        self.assertIn("updating", self.sw("install")); self.assertEqual((src / "file").read_text(), "newer\n")
+        self.assertEqual((self.t / f"home/engine-{old[:8]}/file").read_text(), "new\n"); self.assertEqual((self.t / "log").read_text().count("hf "), hf, "an update must not download the weights again")
+        self.assertIn("ready", self.sw("start")); self.sw("stop"); self.assertNotIn("updating", self.sw("install"))
+        (src / "file").write_text("somebody's own change\n"); self.assertIn("move", self.sw("install", ok=False)); self.assertEqual((src / "file").read_text(), "somebody's own change\n")
 
     def test_wrong_dense_file_never_starts(self):
         self.sw("install"); (self.t / "home/sidecars/q4_dense_qtip_swiftsb_tp1.bin").write_bytes(b"stock")

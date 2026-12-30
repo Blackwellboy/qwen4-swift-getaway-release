@@ -1,5 +1,5 @@
 diff --git a/scripts/start_aldrise_v8.sh b/scripts/start_aldrise_v8.sh
-index c7c132d..e8444ad 100755
+index c7c132d..41b3208 100755
 --- a/scripts/start_aldrise_v8.sh
 +++ b/scripts/start_aldrise_v8.sh
 @@ -5,7 +5,7 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -7,7 +7,7 @@ index c7c132d..e8444ad 100755
  usage() {
    echo 'Usage: scripts/start_aldrise_v8.sh [--check] [--verify-hashes]'
 -  echo 'Environment: KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 VERIFY_HASHES=0|1'
-+  echo 'Environment: KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 DENSE_QTIP_FILE=<name.bin> VERIFY_HASHES=0|1'
++  echo 'Environment: KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5 DENSE_QTIP_FILE=<name.bin> FASTBOOT_DIR=<folder> FASTBOOT_MODE=auto|read|verify VERIFY_HASHES=0|1'
  }
  check=0
  verify_hashes=${VERIFY_HASHES:-0}
@@ -51,7 +51,20 @@ index c7c132d..e8444ad 100755
  sock=$runtime/engine.sock
  echo "Runtime directory $runtime"
  cp "$cal/q4_lt_algos_sm121.bin" "$runtime/"
-@@ -134,12 +136,12 @@ engine_id=$(docker create --name "$engine" "${common[@]}" --ulimit memlock=-1:-1
+@@ -129,17 +131,24 @@ trap 'exit 130' INT TERM
+ common=(--memory=120g --memory-swap=120g --pull=never --network host --ipc host --gpus all --cpuset-cpus 5-9,15-19 --init
+   -u "$(id -u):$(id -g)" -e HOME=/tmp -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1
+   -v "$mount:/hf:ro" -v "$runtime:$runtime")
++# Ready-made weights: the first start writes the pack (about 50 GB), later ones read it.
++fast=()
++if [[ -n ${FASTBOOT_DIR:-} ]]; then
++  [[ ${FASTBOOT_MODE:-auto} =~ ^(auto|read|verify)$ ]] || fail 'FASTBOOT_MODE must be auto, read or verify'
++  mkdir -p -- "$FASTBOOT_DIR"
++  fast=(-v "$(realpath -e -- "$FASTBOOT_DIR"):/fastboot" -e "Q4_FASTBOOT_PACK=/fastboot/weights.pack" -e "Q4_FASTBOOT_MODE=${FASTBOOT_MODE:-auto}" -e "Q4_FASTBOOT_THREADS=${FASTBOOT_THREADS:-}")
++fi
+ engine_id=$(docker create --name "$engine" "${common[@]}" --ulimit memlock=-1:-1 \
+-  --env-file "$runtime/engine.env" -v "$cal:/cal:ro" -v "$bin:/engine:ro" \
++  --env-file "$runtime/engine.env" -v "$cal:/cal:ro" -v "$bin:/engine:ro" "${fast[@]}" \
    --entrypoint /usr/bin/taskset "$image" -c 5-9,15-19 /engine/q4_engine \
    --model "$model" --cache-dir "$runtime" --tp 1 --threads 10 \
    --max-ctx 1048576 --max-batch 8 --prefill-chunk 8192 \
@@ -66,7 +79,39 @@ index c7c132d..e8444ad 100755
    --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
    --sam-lib /engine/libdual_sam_v2.so --sam-bypass-m 160 --sam-min-match 9 \
    --template-sam-corpus /cal/q4_slot_sam_corpus_v4_clean.ssam3 \
-@@ -174,7 +176,7 @@ for ((n=0; n<180; n++)); do
+@@ -149,13 +158,14 @@ http_id=$(docker create --name "$http" "${common[@]}" -v "$repo/server:/server:r
+   --entrypoint /usr/bin/taskset "$image" -c 5-9,15-19 python3 -Bu /server/server_ipc.py \
+   --ipc-sock "$sock" --tokenizer "$model" --preload-vision --max-ctx 1048576 \
+   --served-model-name Qwen/Qwen4-35B-A3B --default-rsm standard --max-batch 8 \
+-  --host "$host" --port "$port")
++  --host "$host" --port "$port" --wait-engine)
+ running() { [[ $(docker inspect -f '{{.State.Running}}' "$1") == true ]] || fail "Container $1 stopped"; }
+-docker start "$engine_id" >/dev/null
+-for ((n=0; n<420; n++)); do
+-  running "$engine_id"
++# The API server loads its vision model beside the engine and opens its port once the engine is ready.
++docker start "$engine_id" "$http_id" >/dev/null
++for ((n=0; n<4200; n++)); do
+   [[ -S $sock ]] && break
+-  sleep 1
++  if ((n % 10 == 0)); then running "$engine_id"; running "$http_id"; fi
++  sleep 0.1
+ done
+ [[ -S $sock ]] || fail 'Engine readiness timeout'
+ docker logs "$engine_id" > "$runtime/engine-start.log" 2>&1
+@@ -164,17 +174,16 @@ grep -F 'scratch_rows=8192' "$runtime/engine-start.log" | grep -F "kv=$kv " | gr
+ if ((mirror)); then
+   grep -F 'W11 FP8 QSA at M>=8192, BF16 KV, VMM mirror through 327680 tokens' "$runtime/engine-start.log"
+ fi
+-docker start "$http_id" >/dev/null
+ probe=$host
+ if [[ $host == 0.0.0.0 ]]; then probe=127.0.0.1; fi
+-for ((n=0; n<180; n++)); do
+-  running "$engine_id"; running "$http_id"
++for ((n=0; n<1800; n++)); do
++  if ((n % 10 == 0)); then running "$engine_id"; running "$http_id"; fi
+   if curl --noproxy '*' -fsS --max-time 3 "http://$probe:$port/health" 2>/dev/null; then
+     echo
      docker logs "$http_id" > "$runtime/http-start.log" 2>&1
      grep -F 'Preloaded Qwen4ExpVisionModel on cuda:0' "$runtime/http-start.log"
      # GB10 uses one physical pool for the page cache and resident weights.
@@ -75,7 +120,7 @@ index c7c132d..e8444ad 100755
  """Ask Linux to reclaim clean read-ahead for these loaded weights only."""
  import json
  import os
-@@ -184,7 +186,10 @@ sys.path.insert(0, sys.argv[1])
+@@ -184,7 +193,10 @@ sys.path.insert(0, sys.argv[1])
  from check_v8_assets import check_file, selected_files
  
  cal, mount, model = [Path(p).resolve(strict=True) for p in sys.argv[2:5]]
@@ -87,6 +132,14 @@ index c7c132d..e8444ad 100755
  files = [(cal, cal / f) for f in names]
  shards = sorted(set(json.loads((model / "model.safetensors.index.json").read_text())["weight_map"].values()))
  files += [(mount, model / s) for s in shards]
+@@ -203,6 +215,6 @@ PYTHON
+     echo "ALDRISE V8.3 ($variant, decode topk=$topk thinking_only=$think_only hot32k=$hot32k) ready at http://$probe:$port/v1"
+     exit 0
+   fi
+-  sleep 1
++  sleep 0.1
+ done
+ fail 'HTTP readiness timeout'
 diff --git a/scripts/start_aldrise_v82_native.sh b/scripts/start_aldrise_v82_native.sh
 index 8786529..a27609a 100755
 --- a/scripts/start_aldrise_v82_native.sh
@@ -143,8 +196,26 @@ index 8786529..a27609a 100755
      "q4_ple_4bit_tp1.bin",
      "q4_lm_cert_pca32.bin",
      "q4_lt_algos_sm121.bin",
+diff --git a/server/server_ipc.py b/server/server_ipc.py
+index e42e31d..934028d 100644
+--- a/server/server_ipc.py
++++ b/server/server_ipc.py
+@@ -3349,9 +3349,13 @@ if __name__ == "__main__":
+                     help="Load vision before HTTP readiness (Q4_PRELOAD_VISION, default 1)")
+     ap.add_argument("--host", default="0.0.0.0")
+     ap.add_argument("--port", type=int, default=8014)
++    ap.add_argument("--wait-engine", action="store_true",
++                    help="Open the port only once the engine's socket is there, so this process can load beside the engine")
+     args = ap.parse_args()
+     app = create_app(
+         args.ipc_sock, args.tokenizer, args.served_model_name, args.default_rsm,
+         max_batch=args.max_batch, max_ctx=args.max_ctx, preload_vision=args.preload_vision,
+     )
++    while args.wait_engine and not os.path.exists(args.ipc_sock):
++        time.sleep(0.05)   # the start script watches both processes and ends this one if the engine fails
+     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
 diff --git a/src/q4_engine.cu b/src/q4_engine.cu
-index 7a42d5c..03e45c3 100644
+index 7a42d5c..dabbe8b 100644
 --- a/src/q4_engine.cu
 +++ b/src/q4_engine.cu
 @@ -15085,8 +15085,9 @@ struct Q4Engine {
@@ -244,6 +315,778 @@ index 7a42d5c..03e45c3 100644
                                               P_cur <= eng.batch_prefill_limit());
              if (can_coalesce_short) {
                  pending_short_pf.push_back(&sl);
+@@ -23352,6 +23382,16 @@ int main(int argc, char** argv) {
+     // Load the proxy, without selecting approximate NVFP4 dispatch for any other path.
+     if(eng.tp_size==1 && getenv("Q4_W13_LM") && atoi(getenv("Q4_W13_LM"))>0)
+         lopts.lm_pass1_nvfp4=true;
++    {
++        std::vector<std::string> dirs;   // in loading order
++        if (!dspark16_dir.empty()) {
++            dirs.push_back(dspark16_dir);
++            std::stringstream spec(dspark_pool_spec);
++            for (std::string item; std::getline(spec, item, ',');)
++                if (const auto eq = item.find('='); eq != std::string::npos) dirs.push_back(item.substr(eq + 1));
++        }
++        if (drafter_dir.empty() || !dspark16_dir.empty()) fastboot_begin(model_dir, lopts, dirs);
++    }
+     if (!load_target_weights(model_dir, lopts, eng.target)) {
+         fprintf(stderr, "[q4_engine] FAILED to load target weights from %s\n", model_dir.c_str());
+         return 1;
+@@ -23486,6 +23526,8 @@ int main(int argc, char** argv) {
+         if (eng.tree_mode == TreeMode::NONE) eng.spec_m = eng.drafter.block_size;
+     }
+ 
++    if (!fastboot_finish() && getenv("Q4_FASTBOOT_MODE") && !strcmp(getenv("Q4_FASTBOOT_MODE"), "verify")) return 1;
++
+     // Bind persistent .asnap files to this exact model/drafter/precision build.
+     {
+         uint64_t mf = q4_sum_dir_bytes(model_dir);
+diff --git a/src/q4_fastboot.h b/src/q4_fastboot.h
+new file mode 100644
+index 0000000..6288b9d
+--- /dev/null
++++ b/src/q4_fastboot.h
+@@ -0,0 +1,442 @@
++// Ready-made weight pack ("FastBoot"): the weights exactly as they lie in GPU memory after a normal load.
++//
++// A normal load spends most of its time converting weights on the CPU, the same work with the same result
++// at every start.  The first start writes the result to one file; later starts read that file with several
++// threads, past the page cache, straight into the same allocations.  The structs are stored member by member,
++// with every GPU pointer replaced by the number of its allocation.  Which members are pointers comes from their
++// types, never from their values: two ints next to each other can look just like a GPU address.
++//
++// The pack names everything it was made from (engine binary, options, settings, each input file's size and
++// time).  Any difference, a short file or a bad checksum means a normal load, never a guess.
++// No CUDA in this header: the GPU calls come in through Gpu, so tests/test_fastboot.cpp runs on any machine.
++#pragma once
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace q4_fastboot {
++
++struct Gpu {
++    bool (*alloc)(void** p, size_t n);
++    void (*release)(void* p);
++    bool (*put)(void* gpu, const void* host, size_t n);
++    bool (*get)(void* host, const void* gpu, size_t n);
++    void* (*host_alloc)(size_t n);   // page-aligned
++    void (*host_free)(void* p);
++};
++
++constexpr size_t kChunk = size_t(16) << 20;
++constexpr size_t kPage = 4096;
++constexpr char kMagic[8] = {'Q', '4', 'F', 'B', '0', '0', '0', '2'};
++
++struct Header {
++    char magic[8];
++    uint64_t data_bytes, meta_off, meta_bytes, meta_sum, file_bytes;
++};
++
++struct Alloc { void* p; uint64_t bytes, off; };
++struct Reloc { uint64_t at, alloc, plus; };
++enum Kind : uint8_t { NUMBER, POINTER, OTHER };   // OTHER isn't plain data (the drafter's std::string): the caller sets it itself
++struct Field { std::string name; size_t at, bytes; Kind kind; };
++struct Section { std::string name; std::vector<uint8_t> image; std::vector<Reloc> relocs; };
++
++inline size_t up(size_t v, size_t a) { return (v + a - 1) / a * a; }
++inline double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
++// Four independent lanes, so it keeps up with the disk. Catches damage, not intent.
++inline uint64_t checksum(const void* data, size_t n) {
++    const uint8_t* p = static_cast<const uint8_t*>(data);
++    constexpr uint64_t A = 0x9E3779B185EBCA87ull, B = 0xC2B2AE3D27D4EB4Full;
++    uint64_t h[4] = {A, B, A ^ B, A + B};
++    auto mix = [&](uint64_t& x, uint64_t v) { x += v * B; x = (x << 31) | (x >> 33); x *= A; };
++    size_t i = 0;
++    for (; i + 32 <= n; i += 32) {
++        uint64_t v[4];
++        memcpy(v, p + i, 32);
++        for (int k = 0; k < 4; ++k) mix(h[k], v[k]);
++    }
++    uint64_t t[4] = {0, 0, 0, 0};
++    memcpy(t, p + i, n - i);
++    for (int k = 0; k < 4; ++k) mix(h[k], t[k]);
++    uint64_t r = n;
++    for (uint64_t x : h) { mix(r, x); r ^= r >> 29; }
++    return r;
++}
++
++class Writer {
++public:
++    void u64(uint64_t v) { raw(&v, 8); }
++    void bytes(const void* p, size_t n) { u64(n); raw(p, n); }
++    std::vector<uint8_t> out;
++private:
++    void raw(const void* p, size_t n) { const auto* b = static_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); }
++};
++
++class Reader {
++public:
++    explicit Reader(const std::vector<uint8_t>& v) : v_(v) {}
++    bool ok = true;
++    uint64_t u64() { uint64_t x = 0; raw(&x, 8); return x; }
++    uint64_t count(size_t each) { uint64_t n = u64(); if (n > (v_.size() - i_) / each) { ok = false; n = 0; } return n; }
++    template <class T> void bytes(T& to) { to.resize(count(1)); raw(&to[0], to.size()); }
++private:
++    void raw(void* p, size_t n) { if (n > v_.size() - i_) { ok = false; return; } if (n) memcpy(p, v_.data() + i_, n); i_ += n; }
++    const std::vector<uint8_t>& v_;
++    size_t i_ = 0;
++};
++
++class Session {
++public:
++    enum Mode { OFF, RESTORE, RECORD };
++    Session(const Gpu& gpu, int threads) : gpu_(gpu), threads_(std::max(1, threads)) {}
++    Session(const Session&) = delete;
++    Session& operator=(const Session&) = delete;
++    Mode mode() const { return mode_; }
++
++    // Reads the whole pack into the GPU, or gets ready to record a normal load. verify = normal load, then compare.
++    void begin(const std::string& path, const std::string& key, bool verify = false, bool write = true) {
++        path_ = path; key_ = key; verify_ = verify; write_ = write;
++        if (!verify_ && restore()) { mode_ = RESTORE; return; }
++        for (auto& a : allocs_) if (a.p) gpu_.release(a.p);
++        allocs_.clear(); sections_.clear(); next_ = 0;
++        mode_ = (verify_ || write_) ? RECORD : OFF;
++    }
++
++    void note_alloc(void* p, size_t bytes) { if (mode_ == RECORD && p && bytes) allocs_.push_back({p, bytes, 0}); }
++
++    // `fields` are all members in order. Bytes between them are padding and are stored as zeros.
++    void record(const std::string& name, const void* obj, size_t n, const std::vector<Field>& fields) {
++        if (mode_ != RECORD) return;
++        Section s; s.name = name; s.image.assign(n, 0);
++        const auto* from = static_cast<const uint8_t*>(obj);
++        std::vector<std::pair<uintptr_t, uint64_t>> by;
++        for (size_t i = 0; i < allocs_.size(); ++i) by.emplace_back(reinterpret_cast<uintptr_t>(allocs_[i].p), i);
++        std::sort(by.begin(), by.end());
++        size_t end = 0;
++        for (const Field& f : fields) {
++            if (f.at < end || f.at - end >= 8 || f.at + f.bytes > n || (f.kind == POINTER && f.bytes != 8)) { refuse(name, f.name, "is not where the list of members says"); return; }
++            end = f.at + f.bytes;
++            if (f.kind == NUMBER) memcpy(s.image.data() + f.at, from + f.at, f.bytes);
++            if (f.kind != POINTER) continue;
++            uint64_t v; memcpy(&v, from + f.at, 8);
++            if (!v) continue;
++            auto it = std::upper_bound(by.begin(), by.end(), std::make_pair(uintptr_t(v), ~uint64_t(0)));
++            if (it == by.begin() || v - (--it)->first >= allocs_[it->second].bytes) { refuse(name, f.name, "points to memory nobody recorded"); continue; }   // all of them in one run
++            s.relocs.push_back({f.at, it->second, v - it->first});
++        }
++        if (n - end >= 8) refuse(name, "the end", "is not where the list of members says");
++        sections_.push_back(std::move(s));
++    }
++
++    // Sections come back in the order in which they were recorded.
++    bool take(const std::string& name, void* obj, size_t n, const std::vector<Field>& fields) {
++        if (mode_ != RESTORE || next_ >= sections_.size()) return false;
++        Section& s = sections_[next_];
++        if (s.name != name || s.image.size() != n) return false;
++        for (const auto& r : s.relocs) { void* p = static_cast<uint8_t*>(allocs_[r.alloc].p) + r.plus; memcpy(s.image.data() + r.at, &p, 8); }
++        for (const Field& f : fields) if (f.kind != OTHER) memcpy(static_cast<uint8_t*>(obj) + f.at, s.image.data() + f.at, f.bytes);
++        ++next_;
++        return true;
++    }
++
++    // Writes the pack after a recorded load. A failure here only costs the next start its speed.
++    bool finish() {
++        const Mode was = mode_;
++        mode_ = OFF;
++        if (was != RECORD || refused_) return !refused_;
++        layout();
++        return verify_ ? compare() : save();
++    }
++
++private:
++    void refuse(const std::string& name, const std::string& member, const char* why) {
++        fprintf(stderr, "[fastboot] no pack: %s.%s %s\n", name.c_str(), member.c_str(), why);
++        refused_ = true;
++    }
++
++    size_t layout() {
++        uint64_t off = 0;
++        for (auto& a : allocs_) { a.off = off; off = up(off + a.bytes, 64); }
++        return data_bytes_ = up(off, kPage);
++    }
++    size_t chunks() const { return (data_bytes_ + kChunk - 1) / kChunk; }
++    size_t chunk_bytes(size_t c) const { return std::min(kChunk, data_bytes_ - c * kChunk); }
++
++    // f(allocation, offset in it, offset in the chunk, length)
++    template <class F> bool each_piece(size_t c, F&& f) const {
++        const uint64_t lo = c * kChunk, hi = lo + chunk_bytes(c);
++        auto it = std::upper_bound(allocs_.begin(), allocs_.end(), lo, [](uint64_t v, const Alloc& a) { return v < a.off + a.bytes; });
++        for (; it != allocs_.end() && it->off < hi; ++it) {
++            const uint64_t b = std::max(lo, it->off), e = std::min(hi, it->off + it->bytes);
++            if (!f(size_t(it - allocs_.begin()), size_t(b - it->off), size_t(b - lo), size_t(e - b))) return false;
++        }
++        return true;
++    }
++
++    // One buffer per thread; chunks are taken in file order.
++    template <class F> bool parallel(F&& work) {
++        std::atomic<size_t> next{0};
++        std::atomic<bool> ok{true};
++        std::vector<std::thread> pool;
++        for (int t = 0; t < threads_; ++t) pool.emplace_back([&] {
++            auto* buf = static_cast<uint8_t*>(gpu_.host_alloc(kChunk));
++            if (!buf) { ok = false; return; }
++            for (size_t c; ok && (c = next++) < chunks();) if (!work(c, buf)) ok = false;
++            gpu_.host_free(buf);
++        });
++        for (auto& t : pool) t.join();
++        return ok;
++    }
++
++    static bool read_at(int fd, void* to, size_t n, uint64_t off) {
++        for (size_t d = 0; d < n;) {
++            const ssize_t r = pread(fd, static_cast<uint8_t*>(to) + d, n - d, off_t(off + d));
++            if (r < 0 && errno == EINTR) continue;
++            if (r <= 0) return false;
++            d += size_t(r);
++        }
++        return true;
++    }
++    static bool write_at(int fd, const void* from, size_t n, uint64_t off) {
++        for (size_t d = 0; d < n;) {
++            const ssize_t r = pwrite(fd, static_cast<const uint8_t*>(from) + d, n - d, off_t(off + d));
++            if (r < 0 && errno == EINTR) continue;
++            if (r <= 0) return false;
++            d += size_t(r);
++        }
++        return true;
++    }
++    // Past the page cache where the file system allows it: on a Spark cached files and GPU memory share one pool.
++    static int open_direct(const std::string& p, int flags) {
++        int fd = ::open(p.c_str(), flags | O_DIRECT | O_CLOEXEC, 0644);
++        if (fd < 0 && errno == EINVAL) fd = ::open(p.c_str(), flags | O_CLOEXEC, 0644);
++        return fd;
++    }
++
++    // Header and tables, without the weights. says = print why the pack can't be used.
++    bool read_tables(bool says) {
++        auto no = [&](const std::string& why) { if (says) fprintf(stderr, "[fastboot] normal load: %s (%s)\n", why.c_str(), path_.c_str()); return false; };
++        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return no("no pack yet");
++        struct stat st{};
++        Header h{};
++        std::vector<uint8_t> meta;
++        bool ok = fstat(fd, &st) == 0 && read_at(fd, &h, sizeof h, 0) && memcmp(h.magic, kMagic, 8) == 0 &&
++                  h.file_bytes == uint64_t(st.st_size) && h.data_bytes % kPage == 0 && h.data_bytes < h.file_bytes &&
++                  h.meta_off == kPage + h.data_bytes && h.meta_bytes <= h.file_bytes - h.meta_off && h.meta_bytes < (uint64_t(1) << 30);
++        if (ok) { meta.resize(h.meta_bytes); ok = read_at(fd, meta.data(), meta.size(), h.meta_off) && checksum(meta.data(), meta.size()) == h.meta_sum; }
++        ::close(fd);
++        if (!ok) return no("the pack is damaged or unfinished");
++        Reader r(meta);
++        std::string key;
++        r.bytes(key);
++        if (key != key_) {
++            size_t i = 0;
++            while (i < key.size() && i < key_.size() && key[i] == key_[i]) ++i;
++            size_t b = i ? key_.rfind('\n', i - 1) : std::string::npos;
++            b = b == std::string::npos ? 0 : b + 1;
++            return no("the pack was made from something else, first at \"" + key_.substr(b, key_.find('\n', b) - b) + "\"");
++        }
++        allocs_.assign(r.count(8), Alloc{nullptr, 0, 0});
++        for (auto& a : allocs_) a.bytes = r.u64();
++        if (layout() != h.data_bytes) r.ok = false;
++        sums_.assign(r.count(8), 0);
++        for (auto& s : sums_) s = r.u64();
++        sections_.resize(r.count(24));
++        for (auto& s : sections_) {
++            r.bytes(s.name); r.bytes(s.image);
++            s.relocs.resize(r.count(24));
++            for (auto& x : s.relocs) {
++                x.at = r.u64(); x.alloc = r.u64(); x.plus = r.u64();
++                if (s.image.size() < 8 || x.at > s.image.size() - 8 || x.alloc >= allocs_.size() || x.plus >= allocs_[x.alloc].bytes) r.ok = false;
++            }
++        }
++        if (!r.ok || sums_.size() != chunks()) { for (auto& a : allocs_) a.p = nullptr; return no("the pack's tables don't add up"); }
++        return true;
++    }
++
++    bool restore() {
++        const double t0 = now();
++        if (!read_tables(true)) return false;
++        const int fd = open_direct(path_, O_RDONLY);
++        if (fd < 0) return false;
++        // Reading starts while the later allocations are still being made.
++        std::atomic<size_t> made{0};
++        std::atomic<bool> stop{false};
++        double t_alloc = 0;
++        std::thread maker([&] {
++            for (auto& a : allocs_) {
++                if (stop || !gpu_.alloc(&a.p, a.bytes)) { stop = true; break; }
++                made.fetch_add(1, std::memory_order_release);
++            }
++            t_alloc = now() - t0;
++        });
++        std::atomic<bool> bad{false};
++        std::atomic<uint64_t> us_read{0}, us_sum{0}, us_put{0};   // summed over the threads: shows whether disk, checks or GPU copies hold it up
++        const bool ok = parallel([&](size_t c, uint8_t* buf) {
++            const size_t n = chunk_bytes(c);
++            const double a = now();
++            if (!read_at(fd, buf, n, kPage + c * kChunk)) return false;
++            const double b = now();
++            if (checksum(buf, n) != sums_[c]) { bad = true; return false; }
++            const double d = now();
++            us_read += uint64_t((b - a) * 1e6); us_sum += uint64_t((d - b) * 1e6);
++            const bool put = each_piece(c, [&](size_t i, size_t from, size_t at, size_t len) {
++                while (made.load(std::memory_order_acquire) <= i) { if (stop) return false; std::this_thread::yield(); }
++                return gpu_.put(static_cast<uint8_t*>(allocs_[i].p) + from, buf + at, len);
++            });
++            us_put += uint64_t((now() - d) * 1e6);
++            return put;
++        });
++        if (!ok) stop = true;
++        maker.join();
++        ::close(fd);
++        if (!ok || made != allocs_.size()) {
++            fprintf(stderr, "[fastboot] normal load: %s (%s)\n", bad ? "the pack is damaged" : "reading the pack failed", path_.c_str());
++            return false;
++        }
++        const double s = now() - t0;
++        fprintf(stderr, "[fastboot] %.2f GiB of ready-made weights read in %.2fs (%.1f GB/s, %zu allocations in %.2fs, %d threads; per thread: disk %.2fs, checks %.2fs, to the GPU %.2fs)\n",
++                double(data_bytes_) / double(1ull << 30), s, double(data_bytes_) / 1e9 / s, allocs_.size(), t_alloc, threads_,
++                double(us_read) / 1e6 / threads_, double(us_sum) / 1e6 / threads_, double(us_put) / 1e6 / threads_);
++        return true;
++    }
++
++    // Chunk c as the file holds it, taken from the GPU. Gaps between allocations are zeros.
++    bool gather(size_t c, uint8_t* buf) {
++        memset(buf, 0, chunk_bytes(c));
++        return each_piece(c, [&](size_t i, size_t from, size_t at, size_t len) {
++            return gpu_.get(buf + at, static_cast<uint8_t*>(allocs_[i].p) + from, len);
++        });
++    }
++
++    bool save() {
++        const double t0 = now();
++        const std::string part = path_ + ".part";
++        auto no = [&](const char* why) { fprintf(stderr, "[fastboot] no pack written: %s (%s)\n", why, path_.c_str()); ::unlink(part.c_str()); return false; };
++        ::unlink(part.c_str());
++        struct statvfs vfs{};
++        struct stat old{};
++        const std::string dir = path_.find('/') == std::string::npos ? "." : path_.substr(0, path_.rfind('/') + 1);
++        if (statvfs(dir.c_str(), &vfs) != 0) return no("the folder is missing");
++        uint64_t room = uint64_t(vfs.f_bavail) * vfs.f_frsize;
++        const uint64_t need = data_bytes_ + (uint64_t(4) << 30);   // 4 GiB stay free
++        if (room < need && stat(path_.c_str(), &old) == 0) {   // the old pack no longer fits these weights anyway
++            ::unlink(path_.c_str());
++            if (statvfs(dir.c_str(), &vfs) == 0) room = uint64_t(vfs.f_bavail) * vfs.f_frsize;
++        }
++        if (room < need) return no("not enough free disk");
++        const int fd = open_direct(part, O_WRONLY | O_CREAT | O_EXCL);
++        if (fd < 0) return no("the file can't be created");
++        sums_.assign(chunks(), 0);
++        bool ok = parallel([&](size_t c, uint8_t* buf) {
++            if (!gather(c, buf)) return false;
++            sums_[c] = checksum(buf, chunk_bytes(c));
++            return write_at(fd, buf, chunk_bytes(c), kPage + c * kChunk);
++        });
++        ok = ::fsync(fd) == 0 && ok;
++        ::close(fd);
++        if (!ok) return no("writing failed");
++        Writer w;
++        w.bytes(key_.data(), key_.size());
++        w.u64(allocs_.size()); for (const auto& a : allocs_) w.u64(a.bytes);
++        w.u64(sums_.size());   for (uint64_t s : sums_) w.u64(s);
++        w.u64(sections_.size());
++        for (const auto& s : sections_) {
++            w.bytes(s.name.data(), s.name.size()); w.bytes(s.image.data(), s.image.size());
++            w.u64(s.relocs.size());
++            for (const auto& r : s.relocs) { w.u64(r.at); w.u64(r.alloc); w.u64(r.plus); }
++        }
++        Header h{};
++        memcpy(h.magic, kMagic, 8);
++        h.data_bytes = data_bytes_; h.meta_off = kPage + data_bytes_; h.meta_bytes = w.out.size();
++        h.meta_sum = checksum(w.out.data(), w.out.size()); h.file_bytes = h.meta_off + h.meta_bytes;
++        const int fd2 = ::open(part.c_str(), O_WRONLY | O_CLOEXEC);
++        ok = fd2 >= 0 && write_at(fd2, w.out.data(), w.out.size(), h.meta_off) && write_at(fd2, &h, sizeof h, 0) && ::fsync(fd2) == 0;
++        if (fd2 >= 0) ::close(fd2);
++        if (!ok || ::rename(part.c_str(), path_.c_str()) != 0) return no("writing failed");
++        const int d = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++        if (d >= 0) { ::fsync(d); ::close(d); }
++        fprintf(stderr, "[fastboot] pack written: %.2f GiB, %zu allocations, %.1fs; the next start reads it (%s)\n",
++                double(h.file_bytes) / double(1ull << 30), allocs_.size(), now() - t0, path_.c_str());
++        return true;
++    }
++
++    // After a normal load: is the pack byte for byte what that load produced?
++    bool compare() {
++        const auto allocs = allocs_; const auto sections = sections_; const size_t data = data_bytes_;
++        bool same = read_tables(true) && allocs_.size() == allocs.size() && sections_.size() == sections.size() && data_bytes_ == data;
++        for (size_t i = 0; same && i < allocs.size(); ++i) { same = allocs_[i].bytes == allocs[i].bytes; allocs_[i].p = allocs[i].p; }
++        for (size_t i = 0; same && i < sections.size(); ++i) {
++            const auto &a = sections[i], &b = sections_[i];
++            same = a.name == b.name && a.image.size() == b.image.size() && a.relocs.size() == b.relocs.size();
++            for (size_t k = 0; same && k < a.relocs.size(); ++k) same = a.relocs[k].at == b.relocs[k].at && a.relocs[k].alloc == b.relocs[k].alloc && a.relocs[k].plus == b.relocs[k].plus;
++            for (size_t k = 0; same && k < a.image.size(); ++k)
++                if (a.image[k] != b.image[k]) { same = false; fprintf(stderr, "[fastboot] %s differs at byte %zu\n", a.name.c_str(), k); }
++        }
++        const int fd = same ? open_direct(path_, O_RDONLY) : -1;
++        same = same && fd >= 0;
++        if (same) {
++            const uint64_t t = data_bytes_;
++            same = parallel([&](size_t c, uint8_t* buf) {
++                const size_t n = chunk_bytes(c);
++                auto* disk = static_cast<uint8_t*>(gpu_.host_alloc(kChunk));
++                const bool eq = disk && read_at(fd, disk, n, kPage + c * kChunk) && gather(c, buf) && memcmp(disk, buf, n) == 0;
++                if (disk) gpu_.host_free(disk);
++                if (!eq) fprintf(stderr, "[fastboot] weights differ in chunk %zu\n", c);
++                return eq;
++            });
++            if (same) fprintf(stderr, "[fastboot] VERIFIED: %.2f GiB in %zu allocations and %zu tables are the same, byte for byte, as a normal load\n",
++                              double(t) / double(1ull << 30), allocs_.size(), sections_.size());
++        }
++        if (fd >= 0) ::close(fd);
++        if (!same) fprintf(stderr, "[fastboot] NOT THE SAME as a normal load: %s\n", path_.c_str());
++        return same;
++    }
++
++    Gpu gpu_;
++    int threads_;
++    Mode mode_ = OFF;
++    bool verify_ = false, write_ = true, refused_ = false;
++    std::string path_, key_;
++    std::vector<Alloc> allocs_;
++    std::vector<uint64_t> sums_;
++    std::vector<Section> sections_;
++    size_t next_ = 0, data_bytes_ = 0;
++};
++
++// Adds one line per file under path (or path itself): name, size and time of last change. Links are followed.
++inline void describe(std::string& key, const std::string& what, const std::string& path) {
++    namespace fs = std::filesystem;
++    std::vector<std::string> lines;
++    auto add = [&](const std::string& name, const std::string& file) {
++        struct stat st{};
++        if (stat(file.c_str(), &st) != 0) { lines.push_back(name + " missing"); return; }
++        if (S_ISREG(st.st_mode)) lines.push_back(name + " " + std::to_string(st.st_size) + " " +
++                                                 std::to_string(int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec));
++    };
++    std::error_code ec;
++    if (path.empty()) lines.push_back("-");
++    else if (fs::is_directory(path, ec)) {
++        for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
++            add(fs::path(it->path()).lexically_relative(path).string(), it->path().string());
++        if (ec) lines.push_back("unreadable " + ec.message());
++    } else add(fs::path(path).filename().string(), path);
++    std::sort(lines.begin(), lines.end());
++    for (const auto& l : lines) key += what + " " + l + "\n";
++}
++
++}  // namespace q4_fastboot
+diff --git a/src/q4_fastboot_fields.h b/src/q4_fastboot_fields.h
+new file mode 100644
+index 0000000..4a872a9
+--- /dev/null
++++ b/src/q4_fastboot_fields.h
+@@ -0,0 +1,78 @@
++// Made by tests/fastboot_fields.py from the structs themselves. Don't edit.
++#pragma once
++#define Q4_FASTBOOT_FIELDS_Q4RankDims(F) \
++    F(tp_size) F(rank) F(gdn_hk) F(gdn_hk_off) F(gdn_hv) F(gdn_hv_off) \
++    F(gdn_qkv_dim) F(gdn_z_dim) F(gdn_qkvz_dim) F(gdn_ba_stride) F(attn_hq) F(attn_hq_off) \
++    F(attn_hkv) F(attn_hkv_off) F(attn_qgate_dim) F(attn_o_in_dim) F(attn_kv_dim) F(attn_qkv_dim) \
++    F(moe_inter) F(moe_inter_off) F(shared_inter) F(shared_inter_off) F(moe_n_blks) F(vocab_local) \
++    F(vocab_off)
++#define Q4_FASTBOOT_FIELDS_HyperConnWeights(F) \
++    F(w6_hc) F(has_combine) F(hc_norm_w) F(w_down) F(w_up) F(w_inj) \
++    F(w_down_fp8) F(ws_down) F(w_up_fp8) F(ws_up) F(w_down_q) F(w_down_s) \
++    F(ws2_down) F(w_up_q) F(w_up_s) F(ws2_up) F(w_down_lt_q) F(w_down_lt_s) \
++    F(w_down_qtip_q) F(w_down_qtip_rs) F(w_down_qtip_bits) F(w_up_qtip_q) F(w_up_qtip_rs) F(w_up_qtip_bits)
++#define Q4_FASTBOOT_FIELDS_PleWeights(F) \
++    F(loaded) F(table_is_bf16) F(table_is_4bit) F(ngram_fp8) F(ngram_bf16) F(ngram_q4) \
++    F(ngram_q4_rs) F(d_ngram_lut16) F(ngram_q4_scale_mult) F(ngram_scale) F(total_rows) F(d_layer_multipliers) \
++    F(d_head_vocab_sizes) F(d_head_offsets) F(h_layer_multipliers) F(h_head_vocab_sizes) F(h_head_offsets) F(key_proj) \
++    F(value_proj) F(kv_proj_q) F(kv_proj_s) F(kv_proj_ws2) F(kv_proj_fp8) F(kv_proj_fp8_ws) \
++    F(kv_proj_pf_fp8) F(kv_proj_pf_fp8_ws) F(norm_key) F(norm_query) F(norm_conv) F(conv_w)
++#define Q4_FASTBOOT_FIELDS_TargetLayerWeights(F) \
++    F(is_full_attn) F(attn_hc) F(mlp_hc) F(gdn_w_qkvz_bf16) F(gdn_w_out_bf16) F(gdn_w_out_w8g32) \
++    F(gdn_w_out_w8g32_sc) F(gdn_w_qkvz_fp8) F(gdn_ws_qkv) F(gdn_ws_z) F(gdn_w_out_fp8) F(gdn_ws_out) \
++    F(gdn_w_qkvz_q) F(gdn_w_qkvz_s) F(gdn_qkvz_ws2) F(gdn_w_out_q) F(gdn_w_out_s) F(gdn_out_ws2) \
++    F(gdn_w_qkvz_lt_q) F(gdn_w_qkvz_lt_s) F(gdn_w_out_lt_q) F(gdn_w_out_lt_s) F(gdn_w_qkvz_w17) F(gdn_w_ba) \
++    F(gdn_w_ba_fp8) F(gdn_w_ba_row_sc) F(gdn_conv_w) F(gdn_neg_A) F(gdn_dt_bias) F(gdn_norm_w) \
++    F(attn_w_qkv_bf16) F(attn_w_o_bf16) F(attn_w_o_w8g32) F(attn_w_o_w8g32_sc) F(attn_w_qkv_fp8) F(attn_ws_q) \
++    F(attn_ws_k) F(attn_ws_v) F(attn_w_o_fp8) F(attn_ws_o) F(attn_w_qkv_q) F(attn_w_qkv_s) \
++    F(attn_qkv_ws2) F(attn_w_o_q) F(attn_w_o_s) F(attn_o_ws2) F(attn_w_qkv_lt_q) F(attn_w_qkv_lt_s) \
++    F(attn_w_o_lt_q) F(attn_w_o_lt_s) F(attn_w_qkv_w17) F(attn_q_norm_w) F(attn_k_norm_w) F(qsa_w_qk) \
++    F(qsa_w_qk_fp8) F(qsa_w_qk_fp8_s) F(qsa_q_norm_w) F(qsa_k_norm_w) F(w_router_shg) F(w_router_fp8) \
++    F(w_router_row_sc) F(sh_w13_bf16) F(sh_w2_bf16) F(sh_w13_fp8) F(sh_w2_fp8) F(sh_w13_fp8_s) \
++    F(sh_w2_fp8_s) F(sh_w13_q) F(sh_w13_s) F(sh_w13_ws2) F(sh_w2_q4) F(sh_w2_s4) \
++    F(sh_w2_ws2) F(moe_w13_q) F(moe_w13_s) F(moe_w13_ws2) F(moe_w2_q4) F(moe_w2_s4) \
++    F(moe_w2_ws2) F(gdn_qtip_fused_qkvz) F(gdn_qkvz_qtip_bits) F(gdn_qkv_qtip_bits) F(gdn_z_qtip_bits) F(gdn_out_qtip_bits) \
++    F(gdn_w_qkvz_qtip_q) F(gdn_w_qkvz_qtip_rs) F(gdn_w_qkv_qtip_q) F(gdn_w_qkv_qtip_rs) F(gdn_w_z_qtip_q) F(gdn_w_z_qtip_rs) \
++    F(gdn_w_out_qtip_q) F(gdn_w_out_qtip_rs) F(attn_qtip_fused_qkv) F(attn_qtip_fused_kv) F(attn_qkv_qtip_bits) F(attn_q_qtip_bits) \
++    F(attn_kv_qtip_bits) F(attn_k_qtip_bits) F(attn_v_qtip_bits) F(attn_o_qtip_bits) F(attn_w_qkv_qtip_q) F(attn_w_qkv_qtip_rs) \
++    F(attn_w_q_qtip_q) F(attn_w_q_qtip_rs) F(attn_w_kv_qtip_q) F(attn_w_kv_qtip_rs) F(attn_w_k_qtip_q) F(attn_w_k_qtip_rs) \
++    F(attn_w_v_qtip_q) F(attn_w_v_qtip_rs) F(attn_w_o_qtip_q) F(attn_w_o_qtip_rs) F(indexed_w13) F(indexed_w2) \
++    F(use_w13_qtip) F(use_w2_qtip) F(qtip_w13_bits_x2) F(qtip_sh_w13_bits_x2) F(qtip_w2_bits_x2) F(moe_w13_qtip_q) \
++    F(moe_w13_qtip_rs) F(sh_w13_qtip_q) F(sh_w13_qtip_rs) F(moe_w2_qtip_q) F(moe_w2_qtip_rs) F(sh_w2_qtip_q) \
++    F(sh_w2_qtip_rs) F(use_tail_w13_qtip) F(use_tail_w2_qtip) F(qtip_tail_w13_bits_x2) F(qtip_tail_w2_bits_x2) F(moe_w13_tail_qtip_q) \
++    F(moe_w13_tail_qtip_rs) F(moe_w2_tail_qtip_q) F(moe_w2_tail_qtip_rs) F(use_moe_2bit) F(moe_2bit_g64) F(skip_routed_moe) \
++    F(moe_out_scale) F(moe_w13_2bit_q) F(moe_w13_2bit_s) F(moe_w2_2bit_q) F(moe_w2_2bit_s)
++#define Q4_FASTBOOT_FIELDS_TargetModelWeights(F) \
++    F(dims) F(dense_mode) F(has_dense_qtip) F(has_hc_qtip) F(dense_qtip_mode_id) F(has_moe_qtip_w13) \
++    F(has_moe_qtip_w2) F(has_moe_tail_qtip_w13) F(has_moe_tail_qtip_w2) F(qtip_lut_hyb2048) F(has_moe_2bit) F(moe_2bit_g64) \
++    F(moe_2bit_lut16) F(embed_tokens) F(final_hc) F(ple) F(lm_head_bf16) F(has_lm_head_bf16) \
++    F(lm_head_fp8) F(lm_head_fp8_s) F(lm_head_q) F(lm_head_s) F(lm_head_ws2) F(has_lm_cert_pca32) \
++    F(lm_cert_rank) F(lm_cert_v_bf16) F(lm_cert_c_bf16) F(lm_cert_c_fp8) F(lm_cert_c_sc_f32) F(lm_cert_r_f32) \
++    F(lm_cert_r_fp8_f32) F(lm_head_hot_rows) F(lm_head_q3_hot) F(lm_head_s3_hot) F(lm_head_ws2_3b_hot) F(lm_head_q1) \
++    F(lm_head_rs1) F(lm_head_hot_ids) F(lm_head_cold_ids) F(layers) F(total_gpu_bytes)
++#define Q4_FASTBOOT_FIELDS_DrafterLayerWeights(F) \
++    F(input_ln_w) F(post_attn_ln_w) F(q_norm_w) F(k_norm_w) F(w_qkv) F(w_o) \
++    F(w_gate_up) F(w_down) F(w_qkv_fp8) F(w_qkv_fp8_s) F(w_o_fp8) F(w_o_fp8_s) \
++    F(w_gu_fp8) F(w_gu_fp8_s) F(w_dn_fp8) F(w_dn_fp8_s) F(w_qkv_q) F(w_qkv_s) \
++    F(w_qkv_ws2) F(w_o_q) F(w_o_s) F(w_o_ws2) F(w_gu_q) F(w_gu_s) \
++    F(w_gu_ws2) F(w_dn_q) F(w_dn_s) F(w_dn_ws2) F(w_qkv_q3) F(w_qkv_s3) \
++    F(w_qkv_ws2_3b) F(w_o_q3) F(w_o_s3) F(w_o_ws2_3b) F(w_gu_q3) F(w_gu_s3) \
++    F(w_gu_ws2_3b) F(w_dn_q3) F(w_dn_s3) F(w_dn_ws2_3b) F(attn_conv_base) F(attn_conv_proj) \
++    F(mlp_conv_base) F(mlp_conv_proj)
++#define Q4_FASTBOOT_FIELDS_DrafterModelWeights(F) \
++    F(loaded) F(is_dflash2) F(weights_nvfp4) F(weights_fp8) F(weights_3bit) F(num_layers) \
++    F(mask_token_id) F(block_size) F(sliding_window) F(layer_sliding_window) F(layer_causal) F(conv_group_size) \
++    F(conv_kernel_size) F(selector_rank) F(selector_top_k) F(sel_hidden_proj) F(sel_pred_cb) F(sel_succ_cb) \
++    F(fc_w) F(fc_w_fp8) F(fc_w_fp8_s) F(fc_w_q) F(fc_w_s) F(fc_w_ws2) \
++    F(fc_w_q3) F(fc_w_s3) F(fc_w_ws2_3b) F(hidden_norm_w) F(norm_w) F(layers) \
++    F(all_kv_q3) F(all_kv_s3) F(all_kv_ws2_3b) F(is_dspark16) F(dspark_src_dir) F(photon_sink_pins) \
++    F(draft_vocab_size) F(markov_vocab_size) F(d_sub_ids) F(fc_hc4_w) F(fc_hc4_q3) F(fc_hc4_s3) \
++    F(fc_hc4_ws2_3b) F(lm32k_q) F(lm32k_s) F(lm32k_ws2) F(lm32k_fp8) F(lm32k_fp8_s) \
++    F(sel_succ_i8) F(sel_succ_fp8) F(sel_succ_sc) F(has_engram56) F(engram_slots_34) F(engram_slots_56) \
++    F(engram_gate_dim) F(eng_tables) F(eng_q_proj) F(eng_k_proj) F(eng_gate_scale) F(eng_gate_bias) \
++    F(eng_q_proj_56) F(eng_k_proj_56) F(eng_gate_scale_56) F(eng_gate_bias_56) F(has_pointer_bridge) F(pointer_bridge_dim) \
++    F(ptr_bridge) F(ptr_bridge_norm) F(has_macro_forge) F(macro_num_idioms) F(macro_num_ctx) F(macro_max_len) \
++    F(macro_gate_hidden) F(macro_threshold) F(macro_lengths) F(macro_first) F(macro_prev) F(macro_tokens) \
++    F(macro_ctx_keys) F(macro_ctx_idiom) F(macro_ctx_prec) F(macro_w1h) F(macro_b1h) F(macro_w1t) \
++    F(macro_w1p) F(macro_w1d) F(macro_w1c) F(macro_w1r) F(macro_w2) F(macro_b2) \
++    F(total_gpu_bytes)
+diff --git a/src/q4_weight_loader.cpp b/src/q4_weight_loader.cpp
+index fbeb259..98455e3 100644
+--- a/src/q4_weight_loader.cpp
++++ b/src/q4_weight_loader.cpp
+@@ -3,6 +3,8 @@
+ // and RadixArk/Qwen4-35B-A3B-Dflash2 (5L GQA-8 SWA-2048, BF16/FP8/NVFP4/3-bit).
+ 
+ #include "q4_weight_loader.h"
++#include "q4_fastboot.h"
++#include "q4_fastboot_fields.h"
+ #include "q4_selective_keep_out.h"
+ #include "q4_lm_cert_pca32_format.h"
+ #include "include/dense_qtip_loader.h"
+@@ -26,6 +28,7 @@
+ #include <sstream>
+ #include <thread>
+ #include <unordered_map>
++#include <type_traits>
+ #include <vector>
+ 
+ namespace q4_eng {
+@@ -738,10 +741,13 @@ static bool gpu_copy_bounced(void* dst, const void* host_src, size_t nb) {
+     return true;
+ }
+ 
++static q4_fastboot::Session* g_fastboot = nullptr;   // set between fastboot_begin() and fastboot_finish()
++
+ template <typename T>
+ static bool gpu_alloc_copy(T** dst, const void* host_src, size_t count, size_t& total_bytes) {
+     size_t nb = count * sizeof(T);
+     WL_CUDA_CHECK(cudaMalloc(dst, nb));
++    if (g_fastboot) g_fastboot->note_alloc(*dst, nb);
+     if (!gpu_copy_bounced(*dst, host_src, nb)) return false;
+     total_bytes += nb;
+     return true;
+@@ -1271,7 +1277,7 @@ void DrafterModelWeights::free_all() {
+ // Target Qwen4-35B-A3B Loader (TP=1)
+ // ============================================================================
+ 
+-bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, TargetModelWeights& out) {
++static bool load_target_weights_slow(const std::string& model_dir, const LoadOptions& opts, TargetModelWeights& out) {
+     auto t0 = std::chrono::steady_clock::now();
+     out.free_all();
+     if (opts.tp_size < 1 || opts.tp_size > 4) {
+@@ -1732,6 +1738,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts,
+                 ple.table_is_bf16 = false;
+                 const size_t total_nb = static_cast<size_t>(total_rows) * Q4Plan::PLE_HEAD_DIM;
+                 WL_CUDA_CHECK(cudaMalloc(&ple.ngram_fp8, total_nb));
++                if (g_fastboot) g_fastboot->note_alloc(ple.ngram_fp8, total_nb);
+                 out.total_gpu_bytes += total_nb;
+                 int64_t row_off = 0;
+                 for (int s = 0; s < num_shards; ++s) {
+@@ -1751,6 +1758,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts,
+                 ple.table_is_bf16 = true;
+                 const size_t total_nb = static_cast<size_t>(total_rows) * Q4Plan::PLE_HEAD_DIM * sizeof(__nv_bfloat16);
+                 WL_CUDA_CHECK(cudaMalloc(&ple.ngram_bf16, total_nb));
++                if (g_fastboot) g_fastboot->note_alloc(ple.ngram_bf16, total_nb);
+                 out.total_gpu_bytes += total_nb;
+                 int64_t row_off = 0;
+                 for (int s = 0; s < num_shards; ++s) {
+@@ -3119,7 +3127,7 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
+ //   - INT8 DP4A Markov sel_succ_cb (8.52 MB from q4_dspark16_markov_int8.bin)
+ //   - 8-Table 512K WideEngram-56 + Convs + Norms (from model.safetensors)
+ // ============================================================================
+-bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir, const DrafterModelWeights* share) {
++static bool load_dspark16_weights_slow(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir, const DrafterModelWeights* share) {
+     auto t0 = std::chrono::steady_clock::now();
+     if (share) {
+         // WT-29 specialist slot: alias the fully-loaded primary weights (frozen
+@@ -3682,4 +3690,129 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
+     return true;
+ }
+ 
++// ---- FastBoot: q4_fastboot.h around the two loaders above ----
++
++static_assert(std::is_trivially_copyable<TargetModelWeights>::value, "a pack stores this struct member by member");
++
++static q4_fastboot::Gpu fastboot_gpu() {
++    q4_fastboot::Gpu g{};
++    g.alloc = [](void** p, size_t n) { return cudaMalloc(p, n) == cudaSuccess; };
++    g.release = [](void* p) { (void)cudaFree(p); };
++    g.put = [](void* gpu, const void* host, size_t n) { return cudaMemcpy(gpu, host, n, cudaMemcpyHostToDevice) == cudaSuccess; };
++    g.get = [](void* host, const void* gpu, size_t n) { return cudaMemcpy(host, gpu, n, cudaMemcpyDeviceToHost) == cudaSuccess; };
++    g.host_alloc = [](size_t n) -> void* { void* p = nullptr; return cudaMallocHost(&p, n) == cudaSuccess ? p : nullptr; };
++    g.host_free = [](void* p) { (void)cudaFreeHost(p); };
++    return g;
++}
++
++// Every member of a weight struct, nested ones included. Names come from q4_fastboot_fields.h, kinds from the types.
++template <class T, class = void> struct FastbootWalk {
++    static void go(std::vector<q4_fastboot::Field>& v, const std::string& name, size_t at) {
++        using U = std::remove_all_extents_t<T>;
++        static_assert(!std::is_class<U>::value || std::is_same<U, std::string>::value, "a struct inside the weights needs its own list of members");
++        const auto kind = std::is_pointer<U>::value ? q4_fastboot::POINTER : std::is_class<U>::value ? q4_fastboot::OTHER : q4_fastboot::NUMBER;
++        for (size_t i = 0; i < sizeof(T) / sizeof(U); ++i)
++            v.push_back({std::is_array<T>::value ? name + "[" + std::to_string(i) + "]" : name, at + i * sizeof(U), sizeof(U), kind});
++    }
++};
++template <class T, size_t N> struct FastbootWalk<T[N], std::enable_if_t<std::is_class<T>::value>> {
++    static void go(std::vector<q4_fastboot::Field>& v, const std::string& name, size_t at) {
++        for (size_t i = 0; i < N; ++i) FastbootWalk<T>::go(v, name + "[" + std::to_string(i) + "]", at + i * sizeof(T));
++    }
++};
++#define Q4_FASTBOOT_ONE(m) FastbootWalk<decltype(S::m)>::go(v, name.empty() ? #m : name + "." #m, at + offsetof(S, m));
++#define Q4_FASTBOOT_WALK(T) template <> struct FastbootWalk<T> { \
++    static void go(std::vector<q4_fastboot::Field>& v, const std::string& name, size_t at) { using S = T; Q4_FASTBOOT_FIELDS_##T(Q4_FASTBOOT_ONE) } };
++Q4_FASTBOOT_WALK(Q4RankDims)
++Q4_FASTBOOT_WALK(HyperConnWeights)
++Q4_FASTBOOT_WALK(PleWeights)
++Q4_FASTBOOT_WALK(TargetLayerWeights)
++Q4_FASTBOOT_WALK(TargetModelWeights)
++Q4_FASTBOOT_WALK(DrafterLayerWeights)
++Q4_FASTBOOT_WALK(DrafterModelWeights)
++
++template <class T> static const std::vector<q4_fastboot::Field>& fastboot_fields() {
++    static const std::vector<q4_fastboot::Field> v = [] { std::vector<q4_fastboot::Field> f; FastbootWalk<T>::go(f, "", 0); return f; }();
++    return v;
++}
++
++// Everything a load depends on. A setting that is missing here could bring back weights made with another value,
++// so tests/test_fastboot.sh compares this list with the getenv calls in the loader and the headers it includes.
++static const char* const kFastbootEnv[] = {
++    "ALDRISE_MODEL_DIR", "Q4_DSPARK_VOCAB", "Q4_LOAD_DISAGG_NVFP4", "Q4_PF_HC_NVFP4", "Q4_PF_NVFP4_DIRECT_BF16", "Q4_PF_NVFP4_MASK",
++    "Q4_QTIP_KEEP_OUT", "Q4_QTIP_KEEP_OUT_ATTN", "Q4_QTIP_KEEP_OUT_ATTN_ALL", "Q4_QTIP_KEEP_OUT_BF16_MASK", "Q4_QTIP_KEEP_OUT_GDN",
++    "Q4_QTIP_KEEP_OUT_INTERIOR", "Q4_QTIP_KEEP_OUT_OUTER", "Q4_QTIP_KEEP_OUT_W8_MASK", "Q4_QTIP_SHARED", "Q4_W11_GDN_K7_OVERRIDE",
++    "Q4_W17_QKV", "Q4_W6_HC"};
++
++static std::string fastboot_key(const std::string& model_dir, const LoadOptions& o, const std::vector<std::string>& drafters) {
++    std::string k = "fastboot 2\n";
++    auto num = [&](const char* n, long long v) { k += std::string("option ") + n + " " + std::to_string(v) + "\n"; };
++    num("tables", static_cast<long long>(sizeof(TargetModelWeights) * 100000 + sizeof(DrafterModelWeights)));
++    num("tp_size", o.tp_size); num("rank", o.rank); num("dense_mode", static_cast<int>(o.dense_mode));
++    num("moe_qtip_safe25b", o.moe_qtip_safe25b); num("disagg_nvfp4_prefill", o.disagg_nvfp4_prefill);
++    num("lm_pass1_1bit", o.lm_pass1_1bit); num("lm_pass1_nvfp4", o.lm_pass1_nvfp4);
++    num("skip_ple_table", o.skip_ple_table); num("dense_qtip_keep_out", o.dense_qtip_keep_out);
++    for (const char* e : kFastbootEnv) { const char* v = std::getenv(e); k += std::string("setting ") + e + " " + (v ? v : "(unset)") + "\n"; }
++    using q4_fastboot::describe;
++    describe(k, "engine", std::filesystem::read_symlink("/proc/self/exe").string());
++    describe(k, "model", model_dir);
++    describe(k, "dense_qtip", o.dense_qtip_path); describe(k, "hc_qtip", o.hc_qtip_path); describe(k, "ple_4bit", o.ple_4bit_path);
++    describe(k, "moe_qtip_w13", o.moe_qtip_w13_path); describe(k, "moe_qtip_w2", o.moe_qtip_w2_path);
++    describe(k, "moe_shared_qtip_w13", o.moe_shared_qtip_w13_path);
++    describe(k, "moe_tail_qtip_w13", o.moe_tail_qtip_w13_path); describe(k, "moe_tail_qtip_w2", o.moe_tail_qtip_w2_path);
++    describe(k, "moe_2bit", o.moe_2bit_path); describe(k, "lod_patch", o.lod_patch_path);
++    describe(k, "lm_cert_pca32", o.lm_cert_pca32_path); describe(k, "lm_hot_vocab", o.lm_hot_vocab_path);
++    for (size_t i = 0; i < drafters.size(); ++i) describe(k, "drafter" + std::to_string(i), drafters[i]);
++    return k;
++}
++
++void fastboot_begin(const std::string& model_dir, const LoadOptions& opts, const std::vector<std::string>& drafters) {
++    const char* path = std::getenv("Q4_FASTBOOT_PACK");
++    if (!path || !*path || opts.tp_size != 1 || g_fastboot) return;
++    const char* m = std::getenv("Q4_FASTBOOT_MODE");
++    const std::string mode = m && *m ? m : "auto";
++    if (mode != "auto" && mode != "read" && mode != "verify") {
++        fprintf(stderr, "[fastboot] Q4_FASTBOOT_MODE must be auto, read or verify: normal load\n");
++        return;
++    }
++    const char* t = std::getenv("Q4_FASTBOOT_THREADS");
++    const int threads = t && *t ? std::min(64, std::max(1, std::atoi(t))) : opts.num_threads;
++    g_fastboot = new q4_fastboot::Session(fastboot_gpu(), threads);
++    g_fastboot->begin(path, fastboot_key(model_dir, opts, drafters), mode == "verify", mode == "auto");
++}
++
++bool fastboot_finish() {
++    if (!g_fastboot) return true;
++    const bool ok = g_fastboot->finish();
++    delete g_fastboot;
++    g_fastboot = nullptr;
++    return ok;
++}
++
++bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, TargetModelWeights& out) {
++    if (g_fastboot && g_fastboot->mode() == q4_fastboot::Session::RESTORE) {
++        if (g_fastboot->take("target", &out, sizeof out, fastboot_fields<TargetModelWeights>())) {
++            fprintf(stderr, "[q4_weight_loader] Target from the pack: %.2f GiB GPU, made with --dense-qtip %s\n",
++                    static_cast<double>(out.total_gpu_bytes) / (1024.0 * 1024.0 * 1024.0), opts.dense_qtip_path.c_str());
++            return true;
++        }
++        fprintf(stderr, "[fastboot] FATAL: the pack holds no target weights\n");
++        return false;
++    }
++    if (!load_target_weights_slow(model_dir, opts, out)) return false;
++    if (g_fastboot) g_fastboot->record("target", &out, sizeof out, fastboot_fields<TargetModelWeights>());
++    return true;
++}
++
++bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir, const DrafterModelWeights* share) {
++    if (g_fastboot && g_fastboot->mode() == q4_fastboot::Session::RESTORE) {
++        if (g_fastboot->take("drafter", &out, sizeof out, fastboot_fields<DrafterModelWeights>())) { out.dspark_src_dir = dspark_dir; return true; }
++        fprintf(stderr, "[fastboot] FATAL: the pack holds no drafter for %s\n", dspark_dir.c_str());
++        return false;
++    }
++    if (!load_dspark16_weights_slow(dspark_dir, out, verbose, num_threads, base_model_dir, share)) return false;
++    if (g_fastboot) g_fastboot->record("drafter", &out, sizeof out, fastboot_fields<DrafterModelWeights>());
++    return true;
++}
++
+ } // namespace q4_eng
+diff --git a/src/q4_weight_loader.h b/src/q4_weight_loader.h
+index c1032d8..d527fe9 100644
+--- a/src/q4_weight_loader.h
++++ b/src/q4_weight_loader.h
+@@ -497,4 +497,10 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
+                            const std::string& base_model_dir = "",
+                            const DrafterModelWeights* share = nullptr);
+ 
++// Ready-made weights (q4_fastboot.h). Q4_FASTBOOT_PACK=<file> turns it on, Q4_FASTBOOT_MODE is auto (read the pack,
++// or load normally and write it), read (never write) or verify (load normally, then compare with the pack).
++// The load calls between begin and finish must come in the same order at every start. drafters = their folders.
++void fastboot_begin(const std::string& model_dir, const LoadOptions& opts, const std::vector<std::string>& drafters);
++bool fastboot_finish();
++
+ } // namespace q4_eng
 diff --git a/src/third_party/stb_image.h b/src/third_party/stb_image.h
 index 9e65b83..44a29fc 100644
 --- a/src/third_party/stb_image.h
@@ -279,6 +1122,168 @@ index 9e65b83..44a29fc 100644
     stbi__uint32 ioff=0, idata_limit=0, i, pal_len=0;
     int first=1,k,interlace=0, color=0;
     stbi__context *s = z->s;
+diff --git a/tests/fastboot_fields.py b/tests/fastboot_fields.py
+new file mode 100644
+index 0000000..650d72e
+--- /dev/null
++++ b/tests/fastboot_fields.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""Lists every member of the weight structs for src/q4_fastboot_fields.h; the compiler finds out which are pointers.
++Usage: tests/fastboot_fields.py > src/q4_fastboot_fields.h   (tests/test_fastboot.sh compares the two)"""
++import os, re
++SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/")
++STRUCTS = (("q4_plan.h", "Q4RankDims"), ("q4_weight_loader.h", "HyperConnWeights"), ("q4_weight_loader.h", "PleWeights"), ("q4_weight_loader.h", "TargetLayerWeights"),
++           ("q4_weight_loader.h", "TargetModelWeights"), ("q4_weight_loader.h", "DrafterLayerWeights"), ("q4_weight_loader.h", "DrafterModelWeights"))
++
++def members(text, name):
++    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
++    i = text.index("{", re.search(r"\bstruct\s+(alignas\(\d+\)\s+)?" + name + r"\s*\{", text).start()) + 1
++    depth, out, cur, body = 0, [], "", False
++    while True:   # split the body into statements; {...} becomes empty
++        c = text[i]; i += 1
++        if c == "{": depth += 1; body = body or bool(re.search(r"\)\s*(const)?\s*$", cur))
++        elif c == "}":
++            if not depth: break
++            depth -= 1
++            if not depth and body: cur, body = "", False   # end of a member function
++        elif depth: pass
++        elif c == ";": out.append(cur); cur = ""
++        else: cur += c
++    names = []
++    for s in out:
++        s = " ".join(s.split())
++        if not s or s.startswith(("static", "using")): continue
++        if "=" in s: s = s[:s.index("=")] + re.sub(r"\([^()]*\)", "", s[s.index("="):])
++        parts = [re.sub(r"\s*=.*", "", p).strip() for p in s.split(",")]
++        if any("(" in p for p in parts): continue   # declaration of a member function
++        names += [re.search(r"(\w+)\s*(\[[^\]]*\]\s*)*$", p)[1] for p in parts]
++    return names
++
++print("// Made by tests/fastboot_fields.py from the structs themselves. Don't edit.\n#pragma once")
++for f, n in STRUCTS:
++    m = members(open(SRC + f).read(), n)
++    print(f"#define Q4_FASTBOOT_FIELDS_{n}(F) \\\n" + "\n".join("    " + " ".join(f"F({x})" for x in m[k:k + 6]) + (" \\" if k + 6 < len(m) else "") for k in range(0, len(m), 6)))
+diff --git a/tests/test_fastboot.cpp b/tests/test_fastboot.cpp
+new file mode 100644
+index 0000000..4191c33
+--- /dev/null
++++ b/tests/test_fastboot.cpp
+@@ -0,0 +1,96 @@
++// The weight pack without a GPU: malloc stands in for GPU memory. Run by tests/test_fastboot.sh.
++#include "q4_fastboot.h"
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <random>
++using namespace q4_fastboot;
++
++static std::mutex mu;
++static std::map<void*, size_t> live;
++static size_t fail_after = ~size_t(0);
++static bool g_alloc(void** p, size_t n) {
++    std::lock_guard<std::mutex> l(mu);
++    if (!fail_after) return false;
++    --fail_after;
++    *p = std::malloc(n); live[*p] = n; return true;
++}
++static void g_free(void* p) { std::lock_guard<std::mutex> l(mu); if (!live.erase(p)) std::abort(); std::free(p); }
++static bool copy(void* a, const void* b, size_t n) { memcpy(a, b, n); return true; }
++static bool put(void* a, const void* b, size_t n) {
++    { std::lock_guard<std::mutex> l(mu); auto it = live.upper_bound(a); --it;
++      if (static_cast<char*>(a) + n > static_cast<char*>(it->first) + it->second) std::abort(); }
++    return copy(a, b, n);
++}
++static void* h_alloc(size_t n) { return std::aligned_alloc(4096, n); }
++static const Gpu gpu{g_alloc, g_free, put, copy, h_alloc, std::free};
++
++struct T { bool a = true; void* p[40] = {}; float f = 1.5f; void* same = nullptr; int n = 7; uint32_t pair[2] = {0, 0}; void* inside = nullptr; };
++struct D { int x = 3; std::string dir; void* own = nullptr; void* shared = nullptr; float f = 2.5f; };
++#define ONE(S, m, k) {#m, offsetof(S, m), sizeof(S::m), k}
++static std::vector<Field> t_fields() {
++    std::vector<Field> f{ONE(T, a, NUMBER)};
++    for (size_t i = 0; i < 40; ++i) f.push_back({"p", offsetof(T, p) + 8 * i, 8, POINTER});
++    for (Field x : {Field ONE(T, f, NUMBER), Field ONE(T, same, POINTER), Field ONE(T, n, NUMBER), Field ONE(T, pair, NUMBER), Field ONE(T, inside, POINTER)}) f.push_back(x);
++    return f;
++}
++static const std::vector<Field> TF = t_fields(), DF{ONE(D, x, NUMBER), ONE(D, dir, OTHER), ONE(D, own, POINTER), ONE(D, shared, POINTER), ONE(D, f, NUMBER)};
++static int fails = 0;
++#define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); ++fails; } } while (0)
++
++static uint32_t lookalike[2];
++static void slow(Session* s, T& t, D& d) {
++    std::mt19937_64 r(1);
++    size_t sizes[40]; for (int i = 0; i < 40; ++i) sizes[i] = i % 3 ? 1 + r() % 5000 : 1 + r() % (40u << 20);
++    sizes[5] = 64; sizes[7] = 0;
++    auto make = [&](size_t n) { void* p = nullptr; if (!n) return p; g_alloc(&p, n); for (size_t i = 0; i < n; ++i) static_cast<uint8_t*>(p)[i] = uint8_t(r() >> 9); if (s) s->note_alloc(p, n); return p; };
++    for (int i = 0; i < 40; ++i) t.p[i] = make(sizes[i]);
++    t.same = t.p[3]; t.n = 99; t.inside = static_cast<char*>(t.p[6]) + 77; if (!lookalike[1]) memcpy(lookalike, &t.p[9], 8); memcpy(t.pair, lookalike, 8);   // two ints that look like a GPU address
++    if (s) s->record("target", &t, sizeof t, TF);
++    d.dir = "a folder name long enough to live on the heap"; d.own = make(12345); d.shared = t.p[0];
++    if (s) s->record("drafter", &d, sizeof d, DF);
++}
++static void clear() { while (!live.empty()) g_free(live.begin()->first); }
++
++int main(int, char** v) {
++    const std::string pack = std::string(v[1]) + "/pack";
++    T a; D b;
++    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RECORD); slow(&s, a, b); CHECK(s.finish()); }
++    std::map<int, std::vector<uint8_t>> want;
++    for (int i = 0; i < 40; ++i) if (a.p[i]) want[i].assign(static_cast<uint8_t*>(a.p[i]), static_cast<uint8_t*>(a.p[i]) + live[a.p[i]]);
++    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n", true); T t; D d; slow(&s, t, d); CHECK(s.finish()); CHECK(s.mode() == Session::OFF); }   // verify: same
++    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n", true); T t; D d; slow(nullptr, t, d);   // verify: one changed byte is found
++      for (auto* p : t.p) if (p) s.note_alloc(p, live[p]);
++      s.record("target", &t, sizeof t, TF); s.note_alloc(d.own, live[d.own]); static_cast<uint8_t*>(t.p[0])[live[t.p[0]] - 1] ^= 1;
++      s.record("drafter", &d, sizeof d, DF); CHECK(!s.finish()); }
++    clear();
++    for (int threads : {1, 8}) {   // restore
++        Session s(gpu, threads); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RESTORE);
++        T t; D d; CHECK(!s.take("drafter", &d, sizeof d, DF)); CHECK(s.take("target", &t, sizeof t, TF));
++        CHECK(s.take("drafter", &d, sizeof d, DF)); CHECK(d.dir.empty()); CHECK(s.finish());
++        CHECK(t.same == t.p[3] && t.n == 99 && t.a && t.f == 1.5f && !t.p[7] && d.shared == t.p[0] && d.f == 2.5f && live[d.own] == 12345 && t.inside == static_cast<char*>(t.p[6]) + 77 && !memcmp(t.pair, lookalike, 8));
++        for (auto& w : want) CHECK(live[t.p[w.first]] == w.second.size() && !memcmp(t.p[w.first], w.second.data(), w.second.size()));
++        clear();
++    }
++    { Session s(gpu, 4); s.begin(pack, "k\nx 2\n", false, false); CHECK(s.mode() == Session::OFF && live.empty()); }   // other key, read only
++    { fail_after = 20; Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RECORD && live.empty()); fail_after = ~size_t(0); }   // GPU full: all given back
++    auto poke = [&](uint64_t at) { std::fstream f(pack, std::ios::in | std::ios::out | std::ios::binary); f.seekg(at); char c; f.get(c); f.seekp(at); f.put(char(c ^ 4)); };
++    const uint64_t size = std::filesystem::file_size(pack);
++    for (uint64_t at : {uint64_t(3), uint64_t(20), uint64_t(4096 + 100), size - 50, size - 1}) {   // one damaged bit anywhere
++        poke(at); Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RECORD && live.empty()); poke(at);
++    }
++    std::filesystem::copy_file(pack, pack + ".short"); std::filesystem::resize_file(pack + ".short", size / 2);
++    { Session s(gpu, 4); s.begin(pack + ".short", "k\nx 1\n"); CHECK(s.mode() == Session::RECORD && live.empty()); }
++    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RESTORE); s.finish(); clear(); }   // still good
++    for (int kind = 0; kind < 3; ++kind) {   // pointers a pack can't carry are refused, and nothing is written
++        Session s(gpu, 2); s.begin(pack + ".no", "k"); T t; int here = 0; void *x, *y, *z; g_alloc(&x, 100000); g_alloc(&y, 100000); g_alloc(&z, 100000);
++        if (x > z) std::swap(x, z);
++        s.note_alloc(x, 100000); if (kind != 1) s.note_alloc(y, 100000); s.note_alloc(z, 100000);
++        t.p[2] = kind == 0 ? static_cast<char*>(z) + 100000 + 64 : kind == 1 ? y : static_cast<void*>(&here);
++        s.record("target", &t, sizeof t, TF); CHECK(!s.finish()); CHECK(!std::filesystem::exists(pack + ".no")); clear();
++    }
++    { Session s(gpu, 2); s.begin(std::string(v[1]) + "/nowhere/pack", "k"); T t; D d; slow(&s, t, d); CHECK(!s.finish()); clear(); }
++    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
++    return fails != 0;
++}
+diff --git a/tests/test_fastboot.sh b/tests/test_fastboot.sh
+new file mode 100755
+index 0000000..37e711b
+--- /dev/null
++++ b/tests/test_fastboot.sh
+@@ -0,0 +1,12 @@
++#!/usr/bin/env bash
++# No GPU needed: the pack's own tests, and every setting the loader reads must be part of the pack's key.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
++read_by_loader=$(grep -hoE '"(Q4|ALDRISE)_[A-Z0-9_]+"' <(sed '/kFastbootEnv\[\]/,/};/d' src/q4_weight_loader.cpp) src/q4_selective_keep_out.h src/w6_hc_pack.h \
++  src/qtip_moe_loader.h src/per_expert_qtip.cuh src/q4_lm_cert_pca32_format.h src/include/{dense_qtip_loader,q4_hc_qtip_loader,q4_ple_4bit_format,q4_dspark16_loader}.h | grep -v FASTBOOT | sort -u)
++in_key=$(sed -n '/kFastbootEnv\[\]/,/};/p' src/q4_weight_loader.cpp | grep -oE '"[A-Z0-9_]+"' | sort -u)
++diff <(echo "$read_by_loader") <(echo "$in_key") || { echo "the key and the loader's settings differ"; exit 1; }
++python3 tests/fastboot_fields.py | diff - src/q4_fastboot_fields.h || { echo "the structs changed: run tests/fastboot_fields.py > src/q4_fastboot_fields.h"; exit 1; }
++${CXX:-g++} -std=c++17 -O1 -g -Wall -Wextra -fsanitize=${SAN:-address,undefined} -Isrc tests/test_fastboot.cpp -o "$tmp/t" -pthread
++"$tmp/t" "$tmp" 2> "$tmp/log" || { cat "$tmp/log"; exit 1; }
 diff --git a/unified_decode.env b/unified_decode.env
 index 5f640b5..9cef442 100644
 --- a/unified_decode.env

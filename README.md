@@ -47,7 +47,9 @@ Both ran on the same Spark with the GPU limited to 2,000 MHz, two starts each, t
 
 ## Install
 
-You need a DGX Spark with Docker, `git`, Python 3 and the Hugging Face command line tool (`pip install -U huggingface_hub`), 120 GB of free disk (90 to 100 GB of downloads), and 88 GB of free memory to start. On our Spark the install took 23 minutes, the first start 77 seconds and a second start 132 seconds.
+You need a DGX Spark with Docker, `git`, Python 3 and the Hugging Face command line tool (`pip install -U huggingface_hub`), 120 GB of free disk (90 to 100 GB of downloads), or 175 GB to use the fast start as well (its file takes 51 GB), and 88 GB of free memory to start. Our two installs took 23 and 33 minutes.
+
+**Start time.** The first start takes one and a half to two and a half minutes and saves the converted weights to one file (51 GB, in `~/swift-getaway-v832/fastboot`). Every later start reads that file: six starts took 14.7 to 17.5 seconds from the start command to the first word with nothing cached, where the version before took 95.5 and 96.5 on the same Spark. The loaded weights are the same byte for byte, and ten test answers were the same word for word. If the file is missing, damaged or made from other weights or settings, or the disk has less than 53 GB free for it, the engine loads the normal way. `FAST_START=0 ./swift.sh start` turns this off; the file can be deleted at any time.
 
 ```bash
 git clone https://github.com/Blackwellboy/qwen4-swift-getaway-release
@@ -57,7 +59,7 @@ cd qwen4-swift-getaway-release
 ./swift.sh check
 ```
 
-`install` downloads the pinned engine source, adds our patch, builds it, downloads the weights, writes the edit into them and checks every file. It can be run again if it is interrupted. Everything goes into `~/swift-getaway-v832`; set `SWIFT_HOME` for another place. It starts nothing and changes no running model. The build needs 20 GB of free memory, so stop a running model first.
+`install` downloads the pinned engine source, adds our patch, builds it, downloads the weights, writes the edit into them and checks every file. It can be run again if it is interrupted. If you have our earlier V8.3.2 kit, run `./swift.sh stop` with it, get the new kit and run `./swift.sh install` again: it builds the new engine, keeps the old one in a folder beside it and downloads no weights again. Everything goes into `~/swift-getaway-v832`; set `SWIFT_HOME` for another place. It starts nothing and changes no running model. The build needs 20 GB of free memory, so stop a running model first.
 
 The API listens on `http://127.0.0.1:8014/v1`, with the model name `Qwen/Qwen4-35B-A3B`. `PORT=8020 ./swift.sh start` picks another port. The API has no password, so keep it on 127.0.0.1 unless your network is trusted.
 
@@ -78,7 +80,7 @@ The engine reads the attention weights from a separate packed file, not from the
 
 ## Checks on this build
 
-One DGX Spark, GPU limited to 2,000 MHz, 29 December 2026.
+One DGX Spark, GPU limited to 2,000 MHz, 29 December 2026. The fast start came a day later and changes only how the weights are loaded. We checked the loaded weights byte for byte and did not repeat this table.
 
 | Check | Result |
 |---|---|
@@ -114,7 +116,7 @@ One DGX Spark, GPU limited to 2,000 MHz, 29 December 2026.
 | Edit file, 130 tensors | `swiftsb-attn.safetensors`, unchanged since the V5.9.2 version | sha256 `ed1c8d57…ecafecd7` | as above |
 | Packed attention weights | `q4_dense_qtip_swiftsb_tp1.bin`, the same 130 tensors at 3.5 bits | sha256 `9c5101a0…ef41d142` | as above |
 
-**Our patch** to the engine: loads our packed file and keeps the attention outputs in BF16 (`DENSE_KEEP_OUT=3`); keeps idle chats in memory; keeps every expert when several people use it, and checks 4 guessed words per user at a time instead of 5 with 5 to 8 users; a longer waiting line for connections; a picture decoder fix; a few test switches that are off.
+**Our patch** to the engine: loads our packed file and keeps the attention outputs in BF16 (`DENSE_KEEP_OUT=3`); keeps idle chats in memory; keeps every expert when several people use it, and checks 4 guessed words per user at a time instead of 5 with 5 to 8 users; a longer waiting line for connections; a picture decoder fix; converted weights kept on disk for fast starts, with the API server loading beside the engine; a few test switches that are off.
 
 ## Credits and licences
 
