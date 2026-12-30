@@ -47,9 +47,9 @@ Both ran on the same Spark with the GPU limited to 2,000 MHz, two starts each, t
 
 ## Install
 
-You need a DGX Spark with Docker, `git`, Python 3 and the Hugging Face command line tool (`pip install -U huggingface_hub`), 120 GB of free disk (90 to 100 GB of downloads), or 175 GB to use the fast start as well (its file takes 51 GB), and 88 GB of free memory to start. Our two installs took 23 and 33 minutes.
+You need a DGX Spark with Docker, `git`, Python 3 and the Hugging Face command line tool (`pip install -U huggingface_hub`), 120 GB of free disk (90 to 100 GB of downloads), or 175 GB to use the fast start as well (its file takes 51 GB), and 88 GB of free memory to start. Our installs took 23 to 33 minutes.
 
-**Start time.** The first start takes one and a half to two and a half minutes and saves the converted weights to one file (51 GB, in `~/swift-getaway-v832/fastboot`). Every later start reads that file: six starts took 14.7 to 17.5 seconds from the start command to the first word with nothing cached, where the version before took 95.5 and 96.5 on the same Spark. The loaded weights are the same byte for byte, and ten test answers were the same word for word. If the file is missing, damaged or made from other weights or settings, or the disk has less than 53 GB free for it, the engine loads the normal way. `FAST_START=0 ./swift.sh start` turns this off; the file can be deleted at any time.
+**Start time.** The first start takes 80 to 140 seconds and saves the converted weights to one file (51 GB, in `~/swift-getaway-v832/fastboot`). Every later start reads that file: three starts took 12.1 to 12.3 seconds from the start command to the first word with nothing cached (13.3 and 13.7 with a prompt of 9,400 tokens first; 10.8 on a second Spark), where our first V8.3.2 release took 95.5 and 96.5 on the same Spark. The server answers text before everything is loaded: the last 18 GB of weights arrive about a second later, and a longer prompt or a picture sent before that waits for them. If the picture model can't be loaded, the server stops, even after `start` has said it is ready. The loaded weights are the same byte for byte, and ten test answers were the same word for word. If the file is missing, damaged or made from other weights or settings, or the disk has less than 53 GB free for it, the engine loads the normal way. `FAST_START=0 ./swift.sh start` turns this off; the file can be deleted at any time.
 
 ```bash
 git clone https://github.com/Blackwellboy/qwen4-swift-getaway-release
@@ -116,7 +116,7 @@ One DGX Spark, GPU limited to 2,000 MHz, 29 December 2026. The fast start came a
 | Edit file, 130 tensors | `swiftsb-attn.safetensors`, unchanged since the V5.9.2 version | sha256 `ed1c8d57…ecafecd7` | as above |
 | Packed attention weights | `q4_dense_qtip_swiftsb_tp1.bin`, the same 130 tensors at 3.5 bits | sha256 `9c5101a0…ef41d142` | as above |
 
-**Our patch** to the engine: loads our packed file and keeps the attention outputs in BF16 (`DENSE_KEEP_OUT=3`); keeps idle chats in memory; keeps every expert when several people use it, and checks 4 guessed words per user at a time instead of 5 with 5 to 8 users; a longer waiting line for connections; a picture decoder fix; converted weights kept on disk for fast starts, with the API server loading beside the engine; a few test switches that are off.
+**Our patch** to the engine: loads our packed file and keeps the attention outputs in BF16 (`DENSE_KEEP_OUT=3`); keeps idle chats in memory; keeps every expert when several people use it, and checks 4 guessed words per user at a time instead of 5 with 5 to 8 users; a longer waiting line for connections; a picture decoder fix; converted weights kept on disk for fast starts, with the API server loading beside the engine and the second expert copy and the picture model loading behind the first answers; a few test switches that are off.
 
 ## Credits and licences
 
