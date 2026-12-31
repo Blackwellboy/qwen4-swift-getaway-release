@@ -288,7 +288,7 @@ index e42e31d..48f814d 100644
 +        time.sleep(0.05)   # the start script watches both processes and ends this one if the engine fails
      uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
 diff --git a/src/q4_engine.cu b/src/q4_engine.cu
-index 7a42d5c..65466be 100644
+index 7a42d5c..4d05263 100644
 --- a/src/q4_engine.cu
 +++ b/src/q4_engine.cu
 @@ -114,6 +114,7 @@
@@ -299,7 +299,65 @@ index 7a42d5c..65466be 100644
  
  using namespace q4_eng;
  
-@@ -11059,6 +11060,8 @@ struct Q4Engine {
+@@ -2552,6 +2553,9 @@ struct Q4Engine {
+         return true;
+     }
+ 
++    std::function<void()> before_weights;   // called once in init_runtime(), before anything reads the weights
++    bool warm_later = false;                // the warm-up for long prompts runs once the server is idle
++
+     void init_runtime() {
+         ENG_CUDA_CHECK(cudaSetDevice(0));
+         ENG_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+@@ -2586,6 +2590,7 @@ struct Q4Engine {
+                getenv("Q4_W13_LM") && atoi(getenv("Q4_W13_LM"))>0) {
+                 constexpr int v=Q4Plan::VOCAB_SIZE;
+                 static_assert(v%128==0);
++                fastboot_ready();
+                 ENG_CUDA_CHECK(cudaMalloc(&w13_radius,sizeof(float2)*v));
+                 ENG_CUDA_CHECK(cudaMalloc(&w13_work,sizeof(*w13_work)));
+                 w13_pf_lm::w9_lm_radius_k<<<v/4,128,0,stream>>>(target.lm_head_bf16,
+@@ -2886,6 +2891,7 @@ struct Q4Engine {
+                 dims().vocab_local!=w17cs::V || !target.lm_head_bf16)
+                 throw std::invalid_argument("W17 CS needs the cold TP1 greedy trial runner");
+             ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
++            fastboot_ready();
+             cs17.init(cs,target.lm_head_bf16);
+         }
+         if (w16_oracle || w16_trials) {
+@@ -3060,6 +3066,9 @@ struct Q4Engine {
+         alloc_dev(&sh_s1_part, 4 * MS * 1024);
+         alloc_dev(&sh_act_sc, MP);
+         wy64_scr.alloc();
++        // Up to here only the addresses of the weights were used. Everything below reads them.
++        fastboot_ready();
++        if (before_weights) { before_weights(); before_weights = nullptr; }
+         {
+             auto pack_hc_u4 = [&](const HyperConnWeights& hc) {
+                 if (!hc.has_combine || !hc.w_inj || !hc.hc_norm_w) return;
+@@ -3640,6 +3649,13 @@ struct Q4Engine {
+             }
+             fprintf(stderr, "[q4_engine] TP=%d RoCE v2 RDMA + ControlBusTP2 ready on rank %d!\n", tp_size, rank);
+         }
++        if (!warm_later) warm_long_prompts();
++        precapture_decode_graphs();
++        fastboot_serving();   // from here on results count, so whatever needs the late weights waits for them
++    }
++
++    // Changes no answer, only how fast the first long prompt is read. Clears the KV of every slot.
++    void warm_long_prompts() {
+         warm_nvfp4_prefill();
+         warm_prefill_general();
+         static const int s_pf_precapture = []() { const char* e = getenv("Q4_PF_PRECAPTURE"); return e ? atoi(e) : 1; }();
+@@ -3706,7 +3722,6 @@ struct Q4Engine {
+                 cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+             }
+         }
+-        precapture_decode_graphs();
+     }
+ 
+     void flush_c1_pending_gdn() {
+@@ -11059,6 +11074,8 @@ struct Q4Engine {
              // rank order for the striped PF128 layout, as in RC20.
              static const int pf_order_init = w8c::env("Q4_W22_ORDERED_PF");
              const int pf_order = (dyn_env_enabled() && getenv("Q4_W22_ORDERED_PF")) ? atoi(getenv("Q4_W22_ORDERED_PF")) : pf_order_init;
@@ -308,7 +366,7 @@ index 7a42d5c..65466be 100644
              // W17_S2_F16: 10-bit FP16 scaled atomic y_buf on eligible M>=4096 layers whose
              // post-MoE HC combine runs w17_hc_i6_k (keeps M<4096 100% deterministic ORDERED_PF=2!).
              const int s2_f16_mode = w17_s2_f16();
-@@ -14563,6 +14566,7 @@ struct Q4Engine {
+@@ -14563,6 +14580,7 @@ struct Q4Engine {
              it->second = cg;
          }
          if (commit_direct && M >= 1024) apply_prefill_l2_window();
@@ -316,7 +374,7 @@ index 7a42d5c..65466be 100644
          ENG_CUDA_CHECK(cudaGraphLaunch(it->second.exec, stream));
      }
  
-@@ -14603,6 +14607,7 @@ struct Q4Engine {
+@@ -14603,6 +14621,7 @@ struct Q4Engine {
              ENG_CUDA_CHECK(cudaGraphInstantiate(&cg.exec, cg.graph, nullptr, nullptr, 0));
              it->second = cg;
          }
@@ -324,7 +382,7 @@ index 7a42d5c..65466be 100644
          ENG_CUDA_CHECK(cudaGraphLaunch(it->second.exec, stream));
      }
  
-@@ -15085,8 +15090,9 @@ struct Q4Engine {
+@@ -15085,8 +15104,9 @@ struct Q4Engine {
          // Cache only this one length per slot. Let the first call run eagerly
          // so cuBLASLt sees every BF16 context shape before stream capture.
          static const bool wide_post=w8c::env("Q4_W21_WIDE_POST")==1;
@@ -335,7 +393,7 @@ index 7a42d5c..65466be 100644
          if (!use_cuda_graph || (L_commit > 32 && !full_copy)) {
              enqueue_post_commit_c1_core(L_commit, is_tree, commit_gdn, projected);
              return;
-@@ -19335,7 +19341,11 @@ struct Q4Engine {
+@@ -19335,7 +19355,11 @@ struct Q4Engine {
              w11sam::Step w11_step;
              // Limit the query before bucket selection. A new match must first
              // earn its wide replay by accepting 20 or more consecutive drafts.
@@ -348,7 +406,7 @@ index 7a42d5c..65466be 100644
              const bool w11_graph = w11_sam_graph_graft && enable_sam && (!is_stoch || point) && (use_tree || lev) &&
                  tp_size==1 && d_w9_slots && w9_draft_fast && !w9_chain2 && !dspark_2pass &&
                  (bs==24 || lev) && step_M>=8 && step_M<=32 && judge_max_bridges==0 && judge_direct_dz<=0 &&
-@@ -20356,10 +20366,21 @@ struct Q4Engine {
+@@ -20356,10 +20380,21 @@ struct Q4Engine {
              }
              const bool do_compact = step_use_tree && (n_acc > 0) && (h_pin->vout[2] != 0);
              const int L_commit = n_acc + 1;
@@ -371,7 +429,7 @@ index 7a42d5c..65466be 100644
                  static const int s_sam_commit_trace = []() { const char* e = getenv("Q4_SAM_TRACE"); return e ? atoi(e) : 0; }();
                  if (s_sam_commit_trace > 0) {
                      fprintf(stderr, "[dual-sam] COMMIT M=%d K=%d n_acc=%d src=%d conf=%d\n",
-@@ -20549,6 +20570,15 @@ struct Q4Engine {
+@@ -20549,6 +20584,15 @@ struct Q4Engine {
          for (auto* sl : active) M_b = std::min(M_b, max_ctx - sl->pos);
          if (lp_only) M_b = 1;
          const int K_b = M_b - 1;
@@ -387,7 +445,7 @@ index 7a42d5c..65466be 100644
  
          int j_ctx_b[ENG_MAX_BATCH];
          float soft_beta_b[ENG_MAX_BATCH];
-@@ -21907,7 +21937,7 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
+@@ -21907,7 +21951,7 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
      addr.sun_family = AF_UNIX;
      snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
      if (bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { perror("bind unix"); exit(1); }
@@ -396,15 +454,7 @@ index 7a42d5c..65466be 100644
      fprintf(stderr, "[q4_engine] IPC server listening on %s (tp=%d, rank=%d, max_ctx=%d, Qwen4-35B-A3B ready!)\n",
              sock_path.c_str(), eng.tp_size, eng.rank, eng.max_ctx);
  
-@@ -22247,6 +22277,7 @@ static bool kv_pressure_trampoline(void* ctx, Q4Engine::BatchStreamSlot& sl, int
- static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, const SamplingParams& default_sp) {
-     signal(SIGPIPE, SIG_IGN);
-     const bool is_master = (eng.tp_size == 1 || eng.rank == 0);
-+    fastboot_serving();
-     int sfd = -1;
-     if (is_master) {
-         unlink(sock_path.c_str());
-@@ -22256,7 +22287,8 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+@@ -22256,7 +22300,8 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
          addr.sun_family = AF_UNIX;
          snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
          if (bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { perror("bind unix"); exit(1); }
@@ -414,7 +464,46 @@ index 7a42d5c..65466be 100644
          fprintf(stderr, "[q4_engine] Continuous-Batched IPC server listening on %s (tp=%d, max_batch=%d, Qwen4-35B-A3B ready!)\n",
                  sock_path.c_str(), eng.tp_size, eng.max_batch);
      } else {
-@@ -22776,8 +22808,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+@@ -22569,6 +22614,17 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+         fprintf(stderr, "[q4_engine] prompts of up to %d tokens start between two chunks of another prefill (Q4_SHORT_BESIDE_PREFILL)\n",
+                 beside_max);
+ 
++    // The warm-up for long prompts: once all weights are there and half a second passed without a request, or before the
++    // first long prompt. It doesn't wait for the late weights: only its time counts, not what it computes.
++    // It clears the KV, so a short chat from before it is read again on its next turn; a longer one is left alone.
++    auto warm_now = [&] {
++        eng.warm_later = false;
++        if (eng.prefix_cache.cached_tokens.size() > 2048 || !eng.prefix_cache.archived.empty()) return;
++        eng.prefix_cache.clear();
++        fastboot_serving(false);
++        eng.warm_long_prompts();
++        fastboot_serving();
++    };
+     int deferred_utility_fd = -1;
+     IpcReqHdr deferred_hdr{};
+     while (true) {
+@@ -22627,9 +22683,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+                             ? ((pending_short_pf.size() == 1) ? s_burst_wait_ms : s_burst_next_ms)
+                             : 2;
+                     }
++                    const bool idle = n_active == 0 && pending_short_pf.empty();
++                    if (eng.warm_later && idle) timeout_ms = 500;
+                     // A request queued beside a prefill comes before any new connection.
+                     const bool from_queue = deferred_utility_fd < 0 && !queued.empty();
+                     int pr = (deferred_utility_fd >= 0 || from_queue) ? 1 : poll(&pfd, 1, timeout_ms);
++                    if (pr == 0 && eng.warm_later && idle) { if (fastboot_all()) warm_now(); continue; }
+                     if (pr <= 0 || (deferred_utility_fd < 0 && !from_queue && !(pfd.revents & POLLIN))) break;
+                     const bool deferred = deferred_utility_fd >= 0 || from_queue;
+                     int a_fd = -1;
+@@ -22649,6 +22708,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
+                         close(a_fd);
+                         continue;
+                     }
++                    if (eng.warm_later && idle && hdr.prompt_len >= 1024) warm_now();
+                     hdr.max_tokens = std::max<uint32_t>(1u, std::min<uint32_t>(hdr.max_tokens, static_cast<uint32_t>(eng.max_ctx) - hdr.prompt_len));
+                     // If only the hot slot is idle, let another request finish
+                     // before reading the utility payload. Never evict the hot slot.
+@@ -22776,8 +22836,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path,
              sl.vis_embeds_bf16 = std::move(req_vis_embeds);
  
              const int P_cur = static_cast<int>(sl.prompt_ids.size());
@@ -429,20 +518,10 @@ index 7a42d5c..65466be 100644
                                               P_cur <= eng.batch_prefill_limit());
              if (can_coalesce_short) {
                  pending_short_pf.push_back(&sl);
-@@ -23352,6 +23388,39 @@ int main(int argc, char** argv) {
-     // Load the proxy, without selecting approximate NVFP4 dispatch for any other path.
-     if(eng.tp_size==1 && getenv("Q4_W13_LM") && atoi(getenv("Q4_W13_LM"))>0)
-         lopts.lm_pass1_nvfp4=true;
-+    {
-+        std::vector<std::string> dirs;   // in loading order
-+        if (!dspark16_dir.empty()) {
-+            dirs.push_back(dspark16_dir);
-+            std::stringstream spec(dspark_pool_spec);
-+            for (std::string item; std::getline(spec, item, ',');)
-+                if (const auto eq = item.find('='); eq != std::string::npos) dirs.push_back(item.substr(eq + 1));
-+        }
-+        if (drafter_dir.empty() || !dspark16_dir.empty()) fastboot_begin(model_dir, lopts, dirs);
-+    }
+@@ -23270,6 +23334,29 @@ int main(int argc, char** argv) {
+         fprintf(stderr, "FATAL: --prefill-chunk exceeds supported maximum %d\n", ENG_MAX_PREFILL_CHUNK);
+         return 1;
+     }
 +    if (eng.enable_sam && sam_lib_path.empty()) {
 +        struct stat st{};
 +        std::string exe_dir = "./";
@@ -466,10 +545,27 @@ index 7a42d5c..65466be 100644
 +            auto load = dl ? reinterpret_cast<fn_template_sam_load_t>(dlsym(dl, "template_sam_load_corpus")) : nullptr;
 +            return load ? load(corpus.c_str()) : -1;
 +        });
+     // ---- ASTRA Section 2: checked 64-bit preflight memory plan (before weights) ----
+     {
+         MemoryPlanInputs in{};
+@@ -23352,6 +23439,16 @@ int main(int argc, char** argv) {
+     // Load the proxy, without selecting approximate NVFP4 dispatch for any other path.
+     if(eng.tp_size==1 && getenv("Q4_W13_LM") && atoi(getenv("Q4_W13_LM"))>0)
+         lopts.lm_pass1_nvfp4=true;
++    {
++        std::vector<std::string> dirs;   // in loading order
++        if (!dspark16_dir.empty()) {
++            dirs.push_back(dspark16_dir);
++            std::stringstream spec(dspark_pool_spec);
++            for (std::string item; std::getline(spec, item, ',');)
++                if (const auto eq = item.find('='); eq != std::string::npos) dirs.push_back(item.substr(eq + 1));
++        }
++        if (drafter_dir.empty() || !dspark16_dir.empty()) fastboot_begin(model_dir, lopts, dirs);
++    }
      if (!load_target_weights(model_dir, lopts, eng.target)) {
          fprintf(stderr, "[q4_engine] FAILED to load target weights from %s\n", model_dir.c_str());
          return 1;
-@@ -23486,6 +23555,8 @@ int main(int argc, char** argv) {
+@@ -23486,6 +23583,8 @@ int main(int argc, char** argv) {
          if (eng.tree_mode == TreeMode::NONE) eng.spec_m = eng.drafter.block_size;
      }
  
@@ -478,7 +574,7 @@ index 7a42d5c..65466be 100644
      // Bind persistent .asnap files to this exact model/drafter/precision build.
      {
          uint64_t mf = q4_sum_dir_bytes(model_dir);
-@@ -23516,21 +23587,6 @@ int main(int argc, char** argv) {
+@@ -23516,21 +23615,6 @@ int main(int argc, char** argv) {
          const char* e = getenv("Q4_TEMPLATE_SAM_CORPUS");
          if (e && *e) { eng.template_sam_corpus = e; eng.enable_template_sam = true; eng.enable_sam = true; }
      }
@@ -500,21 +596,36 @@ index 7a42d5c..65466be 100644
      if (eng.enable_sam && !sam_lib_path.empty()) {
          eng.sam_dl = dlopen(sam_lib_path.c_str(), RTLD_NOW);
          if (eng.sam_dl) {
-@@ -23560,7 +23616,7 @@ int main(int argc, char** argv) {
+@@ -23560,11 +23644,13 @@ int main(int argc, char** argv) {
                      fprintf(stderr, "[q4_engine] WARNING: %s lacks Template-SAM ABI; disabling\n", sam_lib_path.c_str());
                      eng.enable_template_sam = false;
                  } else if (!eng.template_sam_corpus.empty()) {
 -                    if (eng.template_sam_load(eng.template_sam_corpus.c_str()) != 0) {
-+                    if ((sam_corpus.valid() ? sam_corpus.get() : eng.template_sam_load(eng.template_sam_corpus.c_str())) != 0) {
++                    auto failed = [&eng] {
                          fprintf(stderr, "[q4_engine] WARNING: failed to load Template-SAM corpus %s\n",
                                  eng.template_sam_corpus.c_str());
                          eng.enable_template_sam = false;
+-                    }
++                    };
++                    if (sam_corpus.valid()) eng.before_weights = [&sam_corpus, failed] { if (sam_corpus.get() != 0) failed(); };
++                    else if (eng.template_sam_load(eng.template_sam_corpus.c_str()) != 0) failed();
+                 } else {
+                     fprintf(stderr, "[q4_engine] Template-SAM live intra-generation only (no corpus)\n");
+                 }
+@@ -23585,6 +23671,7 @@ int main(int argc, char** argv) {
+         throw std::invalid_argument("Wave 16 Wide/sort requires single-stream IPC");
+     if (eng.w11_cert && (batch_cli || !ipc_sock.empty()))
+         throw std::invalid_argument("W11 certification supports the single-request CLI");
++    eng.warm_later = !ipc_sock.empty() && !batch_cli && eng.tp_size == 1 && eng.max_batch > 1 && fastboot_on();
+     eng.init_runtime();
+     if (eng.rank == 0 && (eng.has_phase_temp_cfg() || eng.draft_temp_cap > 0.0f)) {
+         fprintf(stderr, "[q4_engine] V5.9.1 Hardened Phase-Aware Sampling + 0-TV Drafter Cap + Post-Think Cycle Guard active: temp_think=%.2f temp_code=%.2f thermal_kick=%.2f (steps=%d) draft_temp_cap=%.2f\n",
 diff --git a/src/q4_fastboot.h b/src/q4_fastboot.h
 new file mode 100644
-index 0000000..8a1041c
+index 0000000..f907787
 --- /dev/null
 +++ b/src/q4_fastboot.h
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,510 @@
 +// Ready-made weight pack ("FastBoot"): the weights exactly as they lie in GPU memory after a normal load.
 +//
 +// A normal load spends most of its time converting weights on the CPU, the same work with the same result
@@ -524,7 +635,8 @@ index 0000000..8a1041c
 +// types, never from their values: two ints next to each other can look just like a GPU address.
 +//
 +// Weights that nothing needs for the first words (the 4-bit expert copy that only reads long prompts) lie at the end:
-+// begin() returns when the rest is there, and wait() blocks until these are too.
++// wait_first() blocks until the rest is there, wait() until these are too. begin() returns as soon as every address
++// is known: the engine sets up everything that needs only addresses while the weights are still being read.
 +//
 +// The pack names everything it was made from (engine binary, options, settings, each input file's size and
 +// time).  Any difference, a short file or a bad checksum means a normal load, never a guess.
@@ -628,7 +740,7 @@ index 0000000..8a1041c
 +    Session& operator=(const Session&) = delete;
 +    Mode mode() const { return mode_; }
 +
-+    // Reads the whole pack into the GPU, or gets ready to record a normal load. verify = normal load, then compare.
++    // Starts reading the pack into the GPU, or gets ready to record a normal load. verify = normal load, then compare.
 +    void begin(const std::string& path, const std::string& key, bool verify = false, bool write = true) {
 +        path_ = path; key_ = key; verify_ = verify; write_ = write;
 +        if (!verify_ && restore()) { mode_ = RESTORE; return; }
@@ -688,6 +800,14 @@ index 0000000..8a1041c
 +        if (failed_) { fprintf(stderr, "[fastboot] FATAL: the rest of the pack can't be read, so it is deleted; the next start loads normally (%s)\n", path_.c_str()); ::unlink(path_.c_str()); }
 +        return !failed_;
 +    }
++    // Until all but the late weights are there. false = they could not be read.
++    bool wait_first() const {
++        const double t = now();
++        while (!first_) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        if (first_ > 0) fprintf(stderr, "[fastboot] setup waited %.2fs for the weights\n", now() - t);
++        return first_ > 0;
++    }
++    const std::string& path() const { return path_; }
 +    bool resting() const { return !done_ || failed_; }
 +
 +    // Writes the pack after a recorded load. A failure here only costs the next start its speed.
@@ -829,37 +949,33 @@ index 0000000..8a1041c
 +        if (!read_tables(true)) return false;
 +        const int fd = open_direct(path_, O_RDONLY);
 +        if (fd < 0) return false;
-+        // Reading starts while the later allocations are still being made.
-+        std::atomic<size_t> made{0};
-+        std::atomic<bool> stop{false};
-+        double t_alloc = 0;
-+        std::thread maker([&] {
-+            for (auto& a : allocs_) {
-+                if (stop || !gpu_.alloc(&a.p, a.bytes)) { stop = true; break; }
-+                made.fetch_add(1, std::memory_order_release);
++        // Reading starts while the later allocations are still being made, and goes on after this function returns.
++        made_ = 0; stop_ = false; first_ = 0; done_ = false; failed_ = false;
++        rest_ = std::thread([this, fd, t0] {
++            double t = t0;
++            bool good = read_chunks(fd, 0, early_chunks_);
++            if (good) report("ready-made weights read", std::min<uint64_t>(early_chunks_ * kChunk, data_bytes_), now() - t, t_alloc_);
++            else stop_ = true;
++            first_ = good ? 1 : -1;
++            if (good && early_chunks_ < chunks()) {
++                t = now();
++                good = read_chunks(fd, early_chunks_, chunks());
++                if (good) report("more read behind the running engine", data_bytes_ - early_chunks_ * kChunk, now() - t, 0);
 +            }
-+            t_alloc = now() - t0;
-+        });
-+        const bool ok = read_chunks(fd, 0, early_chunks_, &made, &stop);
-+        if (!ok) stop = true;
-+        maker.join();
-+        if (!ok || made != allocs_.size()) {
 +            ::close(fd);
-+            fprintf(stderr, "[fastboot] normal load: %s (%s)\n", bad_ ? "the pack is damaged" : "reading the pack failed", path_.c_str());
-+            return false;
-+        }
-+        report("ready-made weights read", early_chunks_ * kChunk > data_bytes_ ? data_bytes_ : early_chunks_ * kChunk, now() - t0, t_alloc);
-+        if (early_chunks_ == chunks()) { ::close(fd); return true; }
-+        done_ = false;
-+        rest_ = std::thread([this, fd] {
-+            const double t = now();
-+            const bool good = read_chunks(fd, early_chunks_, chunks(), nullptr, nullptr);
-+            ::close(fd);
-+            if (good) report("more read behind the running engine", data_bytes_ - early_chunks_ * kChunk, now() - t, 0);
 +            failed_ = !good;
 +            done_ = true;
 +        });
-+        return true;
++        for (auto& a : allocs_) {
++            if (stop_ || !gpu_.alloc(&a.p, a.bytes)) { stop_ = true; break; }
++            t_alloc_ = now() - t0;
++            made_.fetch_add(1, std::memory_order_release);
++        }
++        if (!stop_) return true;
++        rest_.join();
++        first_ = 1; done_ = true; failed_ = false;
++        fprintf(stderr, "[fastboot] normal load: %s (%s)\n", bad_ ? "the pack is damaged" : "reading the pack failed", path_.c_str());
++        return false;
 +    }
 +
 +    // Seconds are per thread: they show whether the disk, the checks or the GPU copies hold it up.
@@ -869,7 +985,7 @@ index 0000000..8a1041c
 +                double(us_read_) / 1e6 / threads_, double(us_sum_) / 1e6 / threads_, double(us_put_) / 1e6 / threads_);
 +    }
 +
-+    bool read_chunks(int fd, size_t first, size_t last, const std::atomic<size_t>* made, const std::atomic<bool>* stop) {
++    bool read_chunks(int fd, size_t first, size_t last) {
 +        us_read_ = 0; us_sum_ = 0; us_put_ = 0;
 +        return parallel(first, last, [&](size_t c, uint8_t* buf) {
 +            const size_t n = chunk_bytes(c);
@@ -880,7 +996,7 @@ index 0000000..8a1041c
 +            const double d = now();
 +            us_read_ += uint64_t((b - a) * 1e6); us_sum_ += uint64_t((d - b) * 1e6);
 +            const bool put = each_piece(c, [&](size_t i, size_t from, size_t at, size_t len) {
-+                while (made && made->load(std::memory_order_acquire) <= i) { if (*stop) return false; std::this_thread::yield(); }
++                while (made_.load(std::memory_order_acquire) <= i) { if (stop_) return false; std::this_thread::yield(); }
 +                return gpu_.put(static_cast<uint8_t*>(allocs_[i].p) + from, buf + at, len);
 +            });
 +            us_put_ += uint64_t((now() - d) * 1e6);
@@ -991,7 +1107,10 @@ index 0000000..8a1041c
 +    std::vector<uint64_t> early_;
 +    size_t next_ = 0, data_bytes_ = 0, early_chunks_ = 0;
 +    std::thread rest_;
-+    std::atomic<bool> done_{true}, failed_{false}, bad_{false};
++    std::atomic<bool> done_{true}, failed_{false}, bad_{false}, stop_{false};
++    std::atomic<size_t> made_{0};
++    std::atomic<int> first_{1};   // 0 = still reading, 1 = there, -1 = failed
++    std::atomic<double> t_alloc_{0};
 +    std::atomic<uint64_t> us_read_{0}, us_sum_{0}, us_put_{0};
 +};
 +
@@ -1102,7 +1221,7 @@ index 0000000..4a872a9
 +    F(macro_w1p) F(macro_w1d) F(macro_w1c) F(macro_w1r) F(macro_w2) F(macro_b2) \
 +    F(total_gpu_bytes)
 diff --git a/src/q4_weight_loader.cpp b/src/q4_weight_loader.cpp
-index fbeb259..32f681c 100644
+index fbeb259..f346da3 100644
 --- a/src/q4_weight_loader.cpp
 +++ b/src/q4_weight_loader.cpp
 @@ -3,6 +3,8 @@
@@ -1170,7 +1289,7 @@ index fbeb259..32f681c 100644
      auto t0 = std::chrono::steady_clock::now();
      if (share) {
          // WT-29 specialist slot: alias the fully-loaded primary weights (frozen
-@@ -3682,4 +3690,155 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
+@@ -3682,4 +3690,176 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
      return true;
  }
  
@@ -1272,16 +1391,37 @@ index fbeb259..32f681c 100644
 +    g_fastboot->begin(path, fastboot_key(model_dir, opts, drafters), mode == "verify", mode == "auto");
 +}
 +
++static bool g_fastboot_restored = false;
 +bool fastboot_finish() {
 +    if (!g_fastboot) return true;
++    g_fastboot_restored = g_fastboot->mode() == q4_fastboot::Session::RESTORE;
 +    const bool ok = g_fastboot->finish();
-+    if (g_fastboot->resting()) g_fastboot_rest = g_fastboot; else delete g_fastboot;
++    if (g_fastboot_restored) g_fastboot_rest = g_fastboot; else delete g_fastboot;
 +    g_fastboot = nullptr;
 +    return ok;
 +}
 +
++// The engine is half set up here, so a pack that turns out bad is deleted and the engine starts over with a normal load.
++void fastboot_ready() {
++    if (!g_fastboot_rest || g_fastboot_rest->wait_first()) return;
++    const bool gone = ::unlink(g_fastboot_rest->path().c_str()) == 0;
++    fprintf(stderr, "[fastboot] normal load: the pack can't be read%s, so the engine starts again (%s)\n", gone ? " and is deleted" : "", g_fastboot_rest->path().c_str());
++    if (!gone) ::unsetenv("Q4_FASTBOOT_PACK");
++    fflush(stderr);
++    std::ifstream f("/proc/self/cmdline", std::ios::binary);
++    std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    std::vector<char*> args;
++    for (size_t i = 0; i < all.size(); i += strlen(&all[i]) + 1) args.push_back(&all[i]);
++    args.push_back(nullptr);
++    ::execv("/proc/self/exe", args.data());
++    perror("[fastboot] FATAL: starting again failed");
++    std::_Exit(1);
++}
++
++bool fastboot_on() { return g_fastboot_restored; }
 +static bool g_fastboot_serving = false;
-+void fastboot_serving() { g_fastboot_serving = true; }
++void fastboot_serving(bool on) { g_fastboot_serving = on; }
++bool fastboot_all() { return !g_fastboot_rest || !g_fastboot_rest->resting(); }
 +
 +void fastboot_wait_slow() {
 +    if (!g_fastboot_serving) return;   // warm-up runs: only their time counts, not what they compute
@@ -1327,10 +1467,10 @@ index fbeb259..32f681c 100644
 +
  } // namespace q4_eng
 diff --git a/src/q4_weight_loader.h b/src/q4_weight_loader.h
-index c1032d8..8cafed6 100644
+index c1032d8..a84abaa 100644
 --- a/src/q4_weight_loader.h
 +++ b/src/q4_weight_loader.h
-@@ -497,4 +497,19 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
+@@ -497,4 +497,22 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
                             const std::string& base_model_dir = "",
                             const DrafterModelWeights* share = nullptr);
  
@@ -1341,7 +1481,10 @@ index c1032d8..8cafed6 100644
 +bool fastboot_finish();
 +// The 4-bit expert copy may still be on its way when the engine opens its socket. Whatever reads it calls
 +// fastboot_wait() first; before fastboot_serving() (warm-up runs) that returns at once.
-+void fastboot_serving();
++void fastboot_serving(bool on = true);
++bool fastboot_all();     // nothing is on its way any more
++bool fastboot_on();      // the weights came from a pack
++void fastboot_ready();   // before the first GPU work that reads weights: until fastboot_begin()'s reading has brought all but the late ones
 +void fastboot_wait_slow();
 +}
 +namespace q4_fastboot { class Session; }
@@ -1429,10 +1572,10 @@ index 0000000..650d72e
 +    print(f"#define Q4_FASTBOOT_FIELDS_{n}(F) \\\n" + "\n".join("    " + " ".join(f"F({x})" for x in m[k:k + 6]) + (" \\" if k + 6 < len(m) else "") for k in range(0, len(m), 6)))
 diff --git a/tests/test_fastboot.cpp b/tests/test_fastboot.cpp
 new file mode 100644
-index 0000000..d84f44e
+index 0000000..203ae8b
 --- /dev/null
 +++ b/tests/test_fastboot.cpp
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,120 @@
 +// The weight pack without a GPU: malloc stands in for GPU memory. Run by tests/test_fastboot.sh.
 +#include "q4_fastboot.h"
 +#include <cstdlib>
@@ -1503,7 +1646,7 @@ index 0000000..d84f44e
 +    for (int threads : {1, 8}) {   // restore
 +        Session s(gpu, threads); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RESTORE);
 +        T t; D d; CHECK(!s.take("drafter", &d, sizeof d, DF)); CHECK(s.take("target", &t, sizeof t, TF));
-+        CHECK(s.take("drafter", &d, sizeof d, DF)); CHECK(d.dir.empty()); CHECK(s.finish());
++        CHECK(s.take("drafter", &d, sizeof d, DF)); CHECK(d.dir.empty()); CHECK(s.finish()); CHECK(s.wait_first()); CHECK(s.wait());
 +        CHECK(t.same == t.p[3] && t.n == 99 && t.a && t.f == 1.5f && !t.p[7] && d.shared == t.p[0] && d.f == 2.5f && live[d.own] == 12345 && t.inside == static_cast<char*>(t.p[6]) + 77 && !memcmp(t.pair, lookalike, 8));
 +        for (auto& w : want) CHECK(live[t.p[w.first]] == w.second.size() && !memcmp(t.p[w.first], w.second.data(), w.second.size()));
 +        clear();
@@ -1513,11 +1656,13 @@ index 0000000..d84f44e
 +    auto poke = [&](uint64_t at) { std::fstream f(pack, std::ios::in | std::ios::out | std::ios::binary); f.seekg(at); char c; f.get(c); f.seekp(at); f.put(char(c ^ 4)); };
 +    const uint64_t size = std::filesystem::file_size(pack);
 +    for (uint64_t at : {uint64_t(3), uint64_t(20), uint64_t(4096 + 100), size - 50, size - 1}) {   // one damaged bit anywhere
-+        poke(at); Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RECORD && live.empty()); poke(at);
++        poke(at);   // found by begin(), or by wait_first() once the engine has gone on
++        { Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RECORD ? live.empty() : at == 4096 + 100 && !s.wait_first()); }
++        clear(); poke(at);
 +    }
 +    std::filesystem::copy_file(pack, pack + ".short"); std::filesystem::resize_file(pack + ".short", size / 2);
 +    { Session s(gpu, 4); s.begin(pack + ".short", "k\nx 1\n"); CHECK(s.mode() == Session::RECORD && live.empty()); }
-+    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RESTORE); s.finish(); clear(); }   // still good
++    { Session s(gpu, 4); s.begin(pack, "k\nx 1\n"); CHECK(s.mode() == Session::RESTORE); s.finish(); CHECK(s.wait()); clear(); }   // still good
 +    for (int kind = 0; kind < 3; ++kind) {   // pointers a pack can't carry are refused, and nothing is written
 +        Session s(gpu, 2); s.begin(pack + ".no", "k"); T t; int here = 0; void *x, *y, *z; g_alloc(&x, 100000); g_alloc(&y, 100000); g_alloc(&z, 100000);
 +        if (x > z) std::swap(x, z);
@@ -1526,7 +1671,7 @@ index 0000000..d84f44e
 +        s.record("target", &t, sizeof t, TF); CHECK(!s.finish()); CHECK(!std::filesystem::exists(pack + ".no")); clear();
 +    }
 +    clear();
-+    {   // late weights: everything else is there after begin(), these after wait()
++    {   // late weights: everything else is there after wait_first(), these after wait()
 +        const auto late = [](const std::string& n) { return n == "same" || n == "inside"; };   // p[3] and p[6]: also reached as "p", so they stay early
 +        const auto own = [](const std::string& n) { return n == "own"; };
 +        const std::string pl = pack + ".late"; T t; D d; std::vector<uint8_t> x; for (int i = 0; i < 40; ++i) t.p[i] = nullptr;
@@ -1540,7 +1685,7 @@ index 0000000..d84f44e
 +        for (int bad = 0; bad < 2; ++bad) {
 +            if (bad) { std::fstream f(pl, std::ios::in | std::ios::out | std::ios::binary); f.seekp(std::streamoff(std::filesystem::file_size(pl) - (20u << 20))); f.put('x'); f.put('y'); f.put('z'); }
 +            Session s(gpu, 4); s.begin(pl, "k"); CHECK(s.mode() == Session::RESTORE); T u; D e;
-+            CHECK(s.take("target", &u, sizeof u, TF)); CHECK(s.take("drafter", &e, sizeof e, DF)); CHECK(s.finish());
++            CHECK(s.take("target", &u, sizeof u, TF)); CHECK(s.take("drafter", &e, sizeof e, DF)); CHECK(s.finish()); CHECK(s.wait_first());
 +            for (auto& w : want) CHECK(!memcmp(u.p[w.first], w.second.data(), w.second.size()));   // early part complete without waiting
 +            CHECK(s.wait() == !bad); CHECK(std::filesystem::exists(pl) == !bad);
 +            if (!bad) { CHECK(!s.resting()); CHECK(!memcmp(e.own, x.data(), x.size())); }

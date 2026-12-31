@@ -139,8 +139,8 @@ class Kit(unittest.TestCase):
             before = dict(self.env); self.env.update(env); out = self.sw("start"); self.env = before
             self.assertEqual("first start" in out, said == "first", out); self.assertEqual("not kept" in out, said == "full", out)
             self.assertIn(asked, (self.t / "log").read_text()); self.sw("stop"); (self.t / "log").write_text("")
-        start(53, "first", f"fast={fast}\n")
-        start(52, "full", "fast=\n")
+        start(52, "first", f"fast={fast}\n")
+        start(51, "full", "fast=\n")
         (fast / "weights.pack").write_text("x")
         start(1, "", f"fast={fast}\n")
         start(500, "", "fast=\n", FAST_START="0")

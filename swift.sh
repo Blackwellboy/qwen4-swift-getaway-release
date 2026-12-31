@@ -15,8 +15,8 @@ engine=swift_getaway_engine http=swift_getaway_http
 src=$root/engine model=$root/model cal=$root/sidecars edit=$root/edit/swiftsb-attn.safetensors dense=q4_dense_qtip_swiftsb_tp1.bin
 ENGINE_URL=https://github.com/Aldrise/aldrise-qwen4-spark.git
 ENGINE_REV=8045b3b                       # V8.3.2
-ENGINE_TREE=1e5e594cd1306b0fd3eb70c9030d4024b6fe4ca8
-OLD_TREES="be9ba6e7dc1b12625f36ee10339e48dd85bc908e 7381ec363b183ec58de7933498d138885f7bafeb"   # what earlier releases of this kit installed: `install` replaces it
+ENGINE_TREE=bfddc2883e26dd55bdcd90c1081813150674e5e7
+OLD_TREES="be9ba6e7dc1b12625f36ee10339e48dd85bc908e 7381ec363b183ec58de7933498d138885f7bafeb 1e5e594cd1306b0fd3eb70c9030d4024b6fe4ca8"   # what earlier releases of this kit installed: `install` replaces it
 MODEL_REPO=RadixArk/Qwen4-35B-A3B-NVFP4 MODEL_REV=7d83fac3c8f038eebf69d6373e332853fb5001a7
 SIDE_REPO=ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121 SIDE_REV=c3ec3195aad055550da53d7508ea34936b79fd0b
 OUR_REPO=BlackwellBoy/Qwen4-35B-A3B-Swift-Getaway EDIT_REV=fd9f252c0fe13d21e770dceb9958f60cc2ff02f2
@@ -124,8 +124,8 @@ for p in sys.stdin.buffer.read().split(b"\0"):
   if [[ ${FAST_START:-1} == 1 ]]; then
     fast=$root/fastboot; mkdir -p "$fast"
     if [[ ! -f $fast/weights.pack ]]; then
-      if [[ $(df -PB1G "$fast" | awk 'NR==2{print $4}') -ge 53 ]]; then say "first start: this one also saves the converted weights, so later starts are fast"
-      else say "less than 53 GB of disk is free, so the converted weights are not kept and every start converts them again"; fast=""; fi
+      if [[ $(df -PB1G "$fast" | awk 'NR==2{print $4}') -ge 52 ]]; then say "first start: this one also saves the converted weights, so later starts are fast"
+      else say "less than 56 GB of disk is free, so the converted weights are not kept and every start converts them again"; fast=""; fi
     fi
   fi
   env FASTBOOT_DIR="$fast" MODEL_DIR="$model" QUANT_CAL="$cal" IMAGE="$image" PORT="$port" HOST="$host" bash "$src/scripts/start_aldrise_v8.sh" > "$root/logs/start.log" 2>&1 ||
